@@ -1,0 +1,38 @@
+{
+  "schema": "web-kernel.release-checklist.v1",
+  "version": "2026-02-08",
+  "gates": [
+    {
+      "id": "baseline.regression",
+      "required": true,
+      "description": "Build + test suite passes with baseline mode defaults.",
+      "command": "./run.sh test"
+    },
+    {
+      "id": "resilience.storage-eviction",
+      "required": true,
+      "description": "Storage eviction drill validates /pkg re-fetch and /data restore.",
+      "command": "./scripts/storage_eviction_drill.sh"
+    },
+    {
+      "id": "rollback.pointer-rehearsal",
+      "required": true,
+      "description": "Channel pointer rollback rehearsal demonstrates immutable artifact reuse.",
+      "command": "./scripts/rehearse_channel_rollback.sh"
+    },
+    {
+      "id": "signature.trust-store-validation",
+      "required": true,
+      "description": "Signature policy and trust-store validate before release.",
+      "command": "./scripts/validate_signature_policy.sh config/signature-policy.release.json"
+    }
+  ],
+  "rollback": {
+    "decisionGate": "Release is blocked if rollback.pointer-rehearsal is not green.",
+    "path": [
+      "Pin previous channel pointer snapshot",
+      "Publish pointer rollback without touching immutable artifacts",
+      "Run rollback.pointer-rehearsal and baseline.regression before unfreezing release"
+    ]
+  }
+}

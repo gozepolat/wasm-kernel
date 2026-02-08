@@ -44,6 +44,17 @@ const terminalHelpButton = document.getElementById("terminal-help-btn");
 const terminalOpenButton = document.getElementById("terminal-open-btn");
 const terminalClearButton = document.getElementById("terminal-clear-btn");
 const terminalOutputNode = document.getElementById("terminal-output");
+const terminalEditorPanel = document.getElementById("terminal-editor");
+const terminalEditorAppNode = document.getElementById("terminal-editor-app");
+const terminalEditorInstanceNode = document.getElementById("terminal-editor-instance");
+const terminalEditorFileNode = document.getElementById("terminal-editor-file");
+const terminalEditorLanguageNode = document.getElementById("terminal-editor-language");
+const terminalEditorDirtyNode = document.getElementById("terminal-editor-dirty");
+const terminalEditorInput = document.getElementById("terminal-editor-input");
+const terminalEditorPreviewNode = document.getElementById("terminal-editor-preview");
+const terminalEditorSaveButton = document.getElementById("terminal-editor-save-btn");
+const terminalEditorSaveCloseButton = document.getElementById("terminal-editor-save-close-btn");
+const terminalEditorCloseButton = document.getElementById("terminal-editor-close-btn");
 
 const netAppIdInput = document.getElementById("net-app-id");
 const httpUrlInput = document.getElementById("http-url");
@@ -91,16 +102,22 @@ const phaseButtons = Object.freeze({
 });
 
 const DEFAULT_CHANNEL = "stable";
+const DEFAULT_USER_CHANNEL = "user";
 const DEFAULT_PING_APP_ID = "demo.ping-logger";
 const DEFAULT_NET_DEBUG_APP_ID = "demo.net-debug";
 const DEFAULT_TERMINAL_APP_ID = "user.terminal";
+const DEFAULT_EDITOR_APP_ID = "user.editor";
 const TERMINAL_INITIAL_CWD = "/home/user_id";
 const TERMINAL_HOME_PATH = "/home/user_id";
 const TERMINAL_HOME_KERNEL_PATH = "/data/home/user_id";
+const TERMINAL_APP_WORKSPACE_DIR = `${TERMINAL_HOME_PATH}/apps`;
 const TERMINAL_ROOT_USER = "root";
 const TERMINAL_ROOT_GROUP = "root";
 const TERMINAL_USER = "user_id";
 const TERMINAL_GROUP = "users";
+const TERMINAL_APP_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const TERMINAL_CHANNEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const TERMINAL_APP_TEMPLATE_WASM_BASE64 = "AGFzbQEAAAA=";
 const PERM_READ = 4;
 const PERM_WRITE = 2;
 const PERM_EXECUTE = 1;
@@ -118,6 +135,13 @@ const PHASE_LABELS = Object.freeze({
 });
 const STORAGE_PERSISTENCE_STATUSES = new Set(["granted", "denied", "unsupported", "error"]);
 const TERMINAL_HISTORY_LIMIT = 120;
+const TERMINAL_EDITOR_SAVE_SHORTCUTS = Object.freeze(["s", "S"]);
+const TERMINAL_EDITOR_SAVE_AND_CLOSE_SHORTCUTS = Object.freeze(["q", "Q"]);
+const TERMINAL_EDITOR_DISCARD_SHORTCUTS = Object.freeze(["x", "X"]);
+const TERMINAL_EDITOR_JS_KEYWORD_PATTERN =
+  /\b(?:async|await|break|case|catch|class|const|continue|default|else|export|extends|false|finally|for|function|if|import|let|new|null|return|static|super|switch|this|throw|true|try|typeof|var|while)\b/g;
+const TERMINAL_EDITOR_JSON_LITERAL_PATTERN = /\b(?:true|false|null)\b/g;
+const TERMINAL_EDITOR_NUMBER_PATTERN = /\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g;
 const TERMINAL_HELP_LINES = Object.freeze([
   "help",
   "pwd",
@@ -126,10 +150,16 @@ const TERMINAL_HELP_LINES = Object.freeze([
   "id",
   "ps",
   "run <appId> [channel]",
+  "app.create <appId> [channel]",
+  "app.publish <appId> [channel]",
   "kill <instanceId>",
   "ls [-laht] [path]",
   "stat <path>",
   "cat <path>",
+  "nano <path> [channel]",
+  "editor.save",
+  "editor.close [--discard]",
+  "editor.status",
   "touch <path>",
   "echo <text>",
   "echo <text> > <path>",
@@ -181,6 +211,7 @@ const state = {
     group: TERMINAL_GROUP,
     permissions: createInitialTerminalPermissions(),
     ownedInstances: new Set(),
+    editor: createInitialTerminalEditorState(),
     busy: false,
     history: [],
     historyIndex: 0,
@@ -298,6 +329,365 @@ function appendTerminalOutput(line) {
   terminalOutputNode.scrollTop = terminalOutputNode.scrollHeight;
 }
 
+function createInitialTerminalEditorState() {
+  return {
+    appId: DEFAULT_EDITOR_APP_ID,
+    channel: DEFAULT_CHANNEL,
+    instanceId: null,
+    filePath: null,
+    kernelPath: null,
+    language: "text",
+    buffer: "",
+    savedBuffer: "",
+    dirty: false,
+  };
+}
+
+function escapeHtmlForEditor(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function createHighlightPlaceholder(placeholders, className, value) {
+  const token = `__EDITOR_HL_${"x".repeat(placeholders.length + 1)}__`;
+  placeholders.push({
+    token,
+    value: `<span class="${className}">${value}</span>`,
+  });
+  return token;
+}
+
+function applyHighlightTokenPlaceholders(source, pattern, className, placeholders) {
+  return source.replace(pattern, (value) => createHighlightPlaceholder(placeholders, className, value));
+}
+
+function restoreHighlightTokenPlaceholders(source, placeholders) {
+  let output = source;
+  for (const placeholder of placeholders) {
+    output = output.split(placeholder.token).join(placeholder.value);
+  }
+  return output;
+}
+
+function highlightEditorText(source, language) {
+  const escaped = escapeHtmlForEditor(source);
+  const placeholders = [];
+  let highlighted = escaped;
+
+  switch (language) {
+    case "json":
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /"(?:\\.|[^"\\])*"(?=\s*:)/g,
+        "editor-token-key",
+        placeholders,
+      );
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /"(?:\\.|[^"\\])*"/g,
+        "editor-token-string",
+        placeholders,
+      );
+      highlighted = highlighted.replace(
+        TERMINAL_EDITOR_JSON_LITERAL_PATTERN,
+        '<span class="editor-token-keyword">$&</span>',
+      );
+      highlighted = highlighted.replace(
+        TERMINAL_EDITOR_NUMBER_PATTERN,
+        '<span class="editor-token-number">$&</span>',
+      );
+      break;
+    case "javascript":
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /\/\*[\s\S]*?\*\//g,
+        "editor-token-comment",
+        placeholders,
+      );
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /\/\/[^\n]*/g,
+        "editor-token-comment",
+        placeholders,
+      );
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g,
+        "editor-token-string",
+        placeholders,
+      );
+      highlighted = highlighted.replace(
+        TERMINAL_EDITOR_JS_KEYWORD_PATTERN,
+        '<span class="editor-token-keyword">$&</span>',
+      );
+      highlighted = highlighted.replace(
+        TERMINAL_EDITOR_NUMBER_PATTERN,
+        '<span class="editor-token-number">$&</span>',
+      );
+      break;
+    case "markdown":
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /^\s*#{1,6}\s.+$/gm,
+        "editor-token-keyword",
+        placeholders,
+      );
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /^\s*[-*+]\s.+$/gm,
+        "editor-token-comment",
+        placeholders,
+      );
+      highlighted = applyHighlightTokenPlaceholders(
+        highlighted,
+        /`[^`\n]+`/g,
+        "editor-token-string",
+        placeholders,
+      );
+      highlighted = highlighted.replace(
+        /\[[^\]]+\]\([^)]+\)/g,
+        '<span class="editor-token-number">$&</span>',
+      );
+      break;
+    default:
+      break;
+  }
+
+  return restoreHighlightTokenPlaceholders(highlighted, placeholders);
+}
+
+function detectEditorLanguage(pathValue) {
+  const lower = String(pathValue ?? "").toLowerCase();
+  if (
+    lower.endsWith(".js") ||
+    lower.endsWith(".mjs") ||
+    lower.endsWith(".cjs") ||
+    lower.endsWith(".ts") ||
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".tsx")
+  ) {
+    return "javascript";
+  }
+  if (lower.endsWith(".json")) {
+    return "json";
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+    return "markdown";
+  }
+  return "text";
+}
+
+function renderTerminalEditorPreview() {
+  if (!terminalEditorInput || !terminalEditorPreviewNode) {
+    return;
+  }
+  const source = terminalEditorInput.value ?? "";
+  const language = state.terminal.editor.language;
+  if (source.length === 0) {
+    terminalEditorPreviewNode.textContent = "";
+    return;
+  }
+  terminalEditorPreviewNode.innerHTML = highlightEditorText(source, language);
+}
+
+function describeTerminalEditorState() {
+  return {
+    appId: state.terminal.editor.appId,
+    channel: state.terminal.editor.channel,
+    instanceId: state.terminal.editor.instanceId,
+    filePath: state.terminal.editor.filePath,
+    language: state.terminal.editor.language,
+    dirty: state.terminal.editor.dirty,
+  };
+}
+
+function resetTerminalEditorState() {
+  state.terminal.editor = createInitialTerminalEditorState();
+  if (terminalEditorInput) {
+    terminalEditorInput.value = "";
+  }
+  if (terminalEditorPreviewNode) {
+    terminalEditorPreviewNode.textContent = "";
+  }
+}
+
+function renderTerminalEditorState() {
+  const active =
+    typeof state.terminal.editor.instanceId === "string" && state.terminal.editor.instanceId.length > 0;
+  if (terminalEditorPanel) {
+    terminalEditorPanel.hidden = !active;
+  }
+
+  if (terminalEditorAppNode) {
+    terminalEditorAppNode.textContent = state.terminal.editor.appId;
+  }
+  if (terminalEditorInstanceNode) {
+    terminalEditorInstanceNode.textContent = active ? state.terminal.editor.instanceId : "none";
+  }
+  if (terminalEditorFileNode) {
+    terminalEditorFileNode.textContent = state.terminal.editor.filePath ?? "none";
+  }
+  if (terminalEditorLanguageNode) {
+    terminalEditorLanguageNode.textContent = state.terminal.editor.language;
+  }
+  if (terminalEditorDirtyNode) {
+    terminalEditorDirtyNode.textContent = state.terminal.editor.dirty ? "unsaved" : "clean";
+  }
+
+  const controlsDisabled = !active || state.terminal.busy;
+  if (terminalEditorInput) {
+    terminalEditorInput.disabled = controlsDisabled;
+  }
+  if (terminalEditorSaveButton) {
+    terminalEditorSaveButton.disabled = controlsDisabled || !state.terminal.editor.dirty;
+  }
+  if (terminalEditorSaveCloseButton) {
+    terminalEditorSaveCloseButton.disabled = controlsDisabled;
+  }
+  if (terminalEditorCloseButton) {
+    terminalEditorCloseButton.disabled = controlsDisabled;
+  }
+}
+
+function openTerminalEditorSession({
+  appId = DEFAULT_EDITOR_APP_ID,
+  channel = DEFAULT_CHANNEL,
+  instanceId,
+  filePath,
+  kernelPath,
+  buffer = "",
+}) {
+  const normalizedBuffer = typeof buffer === "string" ? buffer : String(buffer ?? "");
+  state.terminal.editor = {
+    appId,
+    channel,
+    instanceId,
+    filePath,
+    kernelPath,
+    language: detectEditorLanguage(filePath),
+    buffer: normalizedBuffer,
+    savedBuffer: normalizedBuffer,
+    dirty: false,
+  };
+  if (terminalEditorInput) {
+    terminalEditorInput.value = normalizedBuffer;
+  }
+  renderTerminalEditorPreview();
+  renderTerminalEditorState();
+  terminalEditorInput?.focus();
+}
+
+async function ensureTerminalEditorSessionRunning() {
+  const editorInstanceId = state.terminal.editor.instanceId;
+  if (typeof editorInstanceId !== "string" || editorInstanceId.length === 0) {
+    throw new Error("editor is not active; run nano <path>");
+  }
+
+  const listed = await sendTerminalRequest("kernel.instances.list", {});
+  const instances = Array.isArray(listed.instances) ? listed.instances : [];
+  const matching = instances.find((entry) => entry.instanceId === editorInstanceId);
+  if (!matching || matching.status !== "running") {
+    throw new Error(`editor instance ${editorInstanceId} is not running; reopen with nano <path>`);
+  }
+  return editorInstanceId;
+}
+
+async function saveTerminalEditorSession({ closeAfterSave = false } = {}) {
+  const editorInstanceId = await ensureTerminalEditorSessionRunning();
+  const filePath = state.terminal.editor.filePath;
+  const kernelPath = state.terminal.editor.kernelPath;
+  if (typeof filePath !== "string" || typeof kernelPath !== "string") {
+    throw new Error("editor target file is not set");
+  }
+
+  const existing = getTerminalPermissionEntry(filePath, {
+    create: false,
+  });
+  if (existing) {
+    if (existing.type === "dir") {
+      throw new Error(`EISDIR: cannot save directory: ${filePath}`);
+    }
+    assertTerminalWriteAccess(filePath, "editor.save", "file");
+  } else {
+    assertTerminalParentWritePermission(filePath, "editor.save");
+  }
+
+  const nextBuffer = terminalEditorInput?.value ?? "";
+  const writeResult = await sendRequest(
+    "kernel.fs.write",
+    {
+      path: kernelPath,
+      encoding: "utf8",
+      data: nextBuffer,
+    },
+    [],
+    8000,
+    {
+      fromPrincipal: editorInstanceId,
+    },
+  );
+  registerTerminalPath(filePath, "file");
+  state.terminal.editor.buffer = nextBuffer;
+  state.terminal.editor.savedBuffer = nextBuffer;
+  state.terminal.editor.dirty = false;
+  renderTerminalEditorPreview();
+  renderTerminalEditorState();
+
+  const result = {
+    appId: state.terminal.editor.appId,
+    channel: state.terminal.editor.channel,
+    instanceId: editorInstanceId,
+    filePath,
+    dirty: state.terminal.editor.dirty,
+    write: writeResult,
+  };
+
+  if (closeAfterSave) {
+    const closeResult = await closeTerminalEditorSession({
+      discardUnsaved: false,
+    });
+    return {
+      ...result,
+      close: closeResult,
+    };
+  }
+  return result;
+}
+
+async function closeTerminalEditorSession({ discardUnsaved = false } = {}) {
+  const editorInstanceId = state.terminal.editor.instanceId;
+  if (typeof editorInstanceId !== "string" || editorInstanceId.length === 0) {
+    return {
+      closed: false,
+      reason: "editor-not-active",
+    };
+  }
+
+  if (state.terminal.editor.dirty && !discardUnsaved) {
+    throw new Error(
+      "editor has unsaved changes; run editor.save, use Ctrl/Cmd+S, or editor.close --discard",
+    );
+  }
+
+  try {
+    await sendTerminalRequest("kernel.stop", {
+      instanceId: editorInstanceId,
+    });
+  } catch (error) {
+    appendLog("editor", `close stop failed: ${error.message}`, "warn");
+  }
+
+  state.terminal.ownedInstances.delete(editorInstanceId);
+  const filePath = state.terminal.editor.filePath;
+  resetTerminalEditorState();
+  renderTerminalEditorState();
+  return {
+    closed: true,
+    discarded: discardUnsaved,
+    instanceId: editorInstanceId,
+    filePath,
+  };
+}
+
 function normalizeTerminalPath(rawPath, basePath = state.terminal.cwd ?? TERMINAL_INITIAL_CWD) {
   const pathInput = typeof rawPath === "string" && rawPath.trim().length > 0 ? rawPath.trim() : ".";
   const normalizedBase =
@@ -403,6 +793,7 @@ function resetTerminalGuardrails() {
   state.terminal.cwd = TERMINAL_INITIAL_CWD;
   state.terminal.permissions = createInitialTerminalPermissions();
   state.terminal.ownedInstances = new Set();
+  resetTerminalEditorState();
 }
 
 function getTerminalDirname(pathValue) {
@@ -749,6 +1140,7 @@ function refreshDerivedSessionState() {
   terminalHelpButton.disabled = !hasKernel || state.terminal.busy;
   terminalOpenButton.disabled = !hasKernel || state.terminal.busy;
   terminalOpenButton.textContent = hasTerminalInstance ? "Restart Terminal" : "Start Terminal";
+  renderTerminalEditorState();
 
   const focused = state.windowModel.getActiveSession();
   artifactNode.textContent = focused ? `${focused.appId}@${focused.channel}` : "unloaded";
@@ -1123,6 +1515,15 @@ async function ensureTerminalReady({ restart = false } = {}) {
   }
 
   if (restart && state.terminal.instanceId) {
+    if (state.terminal.editor.instanceId) {
+      try {
+        await closeTerminalEditorSession({
+          discardUnsaved: true,
+        });
+      } catch (error) {
+        appendLog("editor", `restart close failed: ${error.message}`, "warn");
+      }
+    }
     try {
       await sendRequest("kernel.stop", {
         instanceId: state.terminal.instanceId,
@@ -1302,6 +1703,92 @@ async function executeTerminalCommand(commandLine) {
     }
     assertTerminalParentWritePermission(target.terminalPath, operationName);
   };
+  const normalizeTerminalAppId = (rawAppId, fieldName = "appId") => {
+    const appId = typeof rawAppId === "string" ? rawAppId.trim() : "";
+    if (!TERMINAL_APP_ID_PATTERN.test(appId)) {
+      throw new Error(
+        `${fieldName} must match ${TERMINAL_APP_ID_PATTERN.toString()} (for example user.hello-world)`,
+      );
+    }
+    return appId;
+  };
+  const normalizeTerminalChannel = (rawChannel, fieldName = "channel") => {
+    const channel = typeof rawChannel === "string" ? rawChannel.trim() : "";
+    if (!TERMINAL_CHANNEL_PATTERN.test(channel)) {
+      throw new Error(`${fieldName} must match ${TERMINAL_CHANNEL_PATTERN.toString()}`);
+    }
+    return channel;
+  };
+  const resolveUserlandAppTargets = (appId) => {
+    const rootTarget = resolveFsTarget(`${TERMINAL_APP_WORKSPACE_DIR}/${appId}`);
+    return {
+      root: rootTarget,
+      manifest: resolveFsTarget(`${rootTarget.terminalPath}/manifest.json`),
+      module: resolveFsTarget(`${rootTarget.terminalPath}/module.wasm`),
+      readme: resolveFsTarget(`${rootTarget.terminalPath}/README.md`),
+    };
+  };
+  const findInstalledPackageRef = async (channel, appId) => {
+    const packages = await sendTerminalRequest("kernel.packages.list", {});
+    const installs = Array.isArray(packages.installs) ? packages.installs : [];
+    const match = installs.find((entry) => entry.channel === channel && entry.appId === appId);
+    if (!match) {
+      return null;
+    }
+    return {
+      channel: match.channel,
+      appId: match.appId,
+      manifestDigest: match.manifestDigest,
+      moduleDigest: match.moduleDigest,
+    };
+  };
+  const installOrUseInstalledPackage = async (channel, appId) => {
+    try {
+      return await sendTerminalRequest("kernel.package.install", {
+        channel,
+        appId,
+      });
+    } catch (error) {
+      const code = getKernelErrorCode(error);
+      if (code !== "E_PACKAGE_FETCH" && code !== "E_PACKAGE_POINTER") {
+        throw error;
+      }
+      const packageRef = await findInstalledPackageRef(channel, appId);
+      if (!packageRef) {
+        throw error;
+      }
+      appendLog(
+        "terminal",
+        `install fallback: using locally available package for ${appId}@${channel} (${code})`,
+        "warn",
+      );
+      return {
+        channel,
+        appId,
+        packageRef,
+        reusedAll: true,
+        localFallback: true,
+      };
+    }
+  };
+  const createUserlandManifestTemplate = (appId) => ({
+    id: appId,
+    name: `User App ${appId}`,
+    version: "0.1.0",
+    entry: "module.wasm",
+    requiredCapabilities: ["log", "ipc"],
+    description: "Userland app scaffold created from the terminal app.",
+  });
+  const publishUserlandApp = async ({ channel, appId, manifest, moduleBase64, manifestPath, modulePath }) =>
+    sendTerminalRequest("kernel.package.publish", {
+      channel,
+      appId,
+      manifest,
+      module: moduleBase64,
+      moduleEncoding: "base64",
+      manifestSource: manifestPath,
+      moduleSource: modulePath,
+    });
 
   switch (command) {
     case "help":
@@ -1317,6 +1804,120 @@ async function executeTerminalCommand(commandLine) {
     case "terminal.restart":
       await ensureTerminalReady({ restart: true });
       return describeTerminalState();
+    case "editor.status":
+    case "nano.status":
+      return describeTerminalEditorState();
+    case "editor.save":
+    case "nano.save":
+      return saveTerminalEditorSession({
+        closeAfterSave: false,
+      });
+    case "editor.close":
+    case "nano.close": {
+      let discardUnsaved = false;
+      for (const option of tokens.slice(1)) {
+        if (option === "--discard") {
+          discardUnsaved = true;
+          continue;
+        }
+        throw new Error(`editor.close: unsupported option ${option}`);
+      }
+      return closeTerminalEditorSession({
+        discardUnsaved,
+      });
+    }
+    case "nano":
+    case "edit": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      const channel = normalizeTerminalChannel(tokens[2] ?? DEFAULT_CHANNEL, "nano channel");
+      const activeEditor = state.terminal.editor;
+      if (activeEditor.instanceId) {
+        const sameTarget = activeEditor.filePath === target.terminalPath;
+        if (activeEditor.dirty && !sameTarget) {
+          throw new Error(
+            `editor has unsaved changes in ${activeEditor.filePath}; run editor.save or editor.close --discard first`,
+          );
+        }
+        if (sameTarget) {
+          terminalEditorInput?.focus();
+          return describeTerminalEditorState();
+        }
+        await closeTerminalEditorSession({
+          discardUnsaved: true,
+        });
+      }
+
+      let openedExistingFile = true;
+      try {
+        const stat = await sendTerminalRequest("kernel.fs.stat", {
+          path: target.kernelPath,
+        });
+        if (stat.type === "dir") {
+          throw new Error(`EISDIR: cannot edit a directory: ${target.terminalPath}`);
+        }
+        assertTerminalReadAccess(target.terminalPath, "nano", "file");
+        assertTerminalWriteAccess(target.terminalPath, "nano", "file");
+        registerTerminalPath(target.terminalPath, "file");
+      } catch (error) {
+        const code = getKernelErrorCode(error);
+        if (code !== "E_FS_NOT_FOUND") {
+          throw error;
+        }
+        openedExistingFile = false;
+        assertTerminalParentWritePermission(target.terminalPath, "nano");
+      }
+
+      const install = await installOrUseInstalledPackage(channel, DEFAULT_EDITOR_APP_ID);
+      let editorInstanceId = null;
+      try {
+        const spawn = await sendTerminalRequest("kernel.spawn", {
+          packageRef: install.packageRef,
+        });
+        editorInstanceId = spawn.instanceId;
+        state.terminal.ownedInstances.add(editorInstanceId);
+        let buffer = "";
+        if (openedExistingFile) {
+          const readResult = await sendRequest(
+            "kernel.fs.read",
+            {
+              path: target.kernelPath,
+              encoding: "utf8",
+            },
+            [],
+            8000,
+            {
+              fromPrincipal: editorInstanceId,
+            },
+          );
+          buffer = readResult.data;
+        }
+        openTerminalEditorSession({
+          appId: install.appId,
+          channel: install.channel,
+          instanceId: editorInstanceId,
+          filePath: target.terminalPath,
+          kernelPath: target.kernelPath,
+          buffer,
+        });
+      } catch (error) {
+        if (typeof editorInstanceId === "string") {
+          try {
+            await sendTerminalRequest("kernel.stop", {
+              instanceId: editorInstanceId,
+            });
+          } catch (_stopError) {
+            // Editor spawn/read cleanup should not hide the original failure.
+          }
+          state.terminal.ownedInstances.delete(editorInstanceId);
+        }
+        throw error;
+      }
+
+      return {
+        editor: describeTerminalEditorState(),
+        openedExistingFile,
+      };
+    }
     case "whoami":
       return state.terminal.user;
     case "id":
@@ -1340,12 +1941,9 @@ async function executeTerminalCommand(commandLine) {
       return sendTerminalRequest("kernel.instances.list", {});
     case "run":
     case "spawn": {
-      const appId = requireArg(1, "appId");
-      const channel = tokens[2] ?? DEFAULT_CHANNEL;
-      const install = await sendTerminalRequest("kernel.package.install", {
-        channel,
-        appId,
-      });
+      const appId = normalizeTerminalAppId(requireArg(1, "appId"), "run appId");
+      const channel = normalizeTerminalChannel(tokens[2] ?? DEFAULT_CHANNEL, "run channel");
+      const install = await installOrUseInstalledPackage(channel, appId);
       const spawn = await sendTerminalRequest("kernel.spawn", {
         packageRef: install.packageRef,
       });
@@ -1356,8 +1954,126 @@ async function executeTerminalCommand(commandLine) {
           appId: install.appId,
           packageRef: install.packageRef,
           reusedAll: install.reusedAll,
+          localFallback: install.localFallback === true,
         },
         spawn,
+      };
+    }
+    case "app.create":
+    case "app.init":
+    case "mkapp": {
+      const appId = normalizeTerminalAppId(requireArg(1, "appId"), "app.create appId");
+      const channel = normalizeTerminalChannel(tokens[2] ?? DEFAULT_USER_CHANNEL, "app.create channel");
+      const targets = resolveUserlandAppTargets(appId);
+      const manifest = createUserlandManifestTemplate(appId);
+      const readme = [
+        `# ${appId}`,
+        "",
+        "Created by `user.terminal` scaffold.",
+        "",
+        "Default capabilities:",
+        "- log",
+        "- ipc",
+        "",
+        "Next steps:",
+        "- edit manifest.json to change metadata/capabilities",
+        `- app.publish ${appId} ${channel}`,
+        `- run ${appId} ${channel}`,
+      ].join("\n");
+
+      assertTerminalParentWritePermission(targets.root.terminalPath, "app.create");
+      await sendTerminalRequest("kernel.fs.open", {
+        path: targets.root.kernelPath,
+        type: "dir",
+        create: true,
+      });
+      registerTerminalPath(targets.root.terminalPath, "dir");
+
+      await ensureWritableFileTarget(targets.manifest, "app.create");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: targets.manifest.kernelPath,
+        encoding: "utf8",
+        data: JSON.stringify(manifest, null, 2),
+      });
+      registerTerminalPath(targets.manifest.terminalPath, "file");
+
+      await ensureWritableFileTarget(targets.module, "app.create");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: targets.module.kernelPath,
+        encoding: "base64",
+        data: TERMINAL_APP_TEMPLATE_WASM_BASE64,
+      });
+      registerTerminalPath(targets.module.terminalPath, "file");
+
+      await ensureWritableFileTarget(targets.readme, "app.create");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: targets.readme.kernelPath,
+        encoding: "utf8",
+        data: readme,
+      });
+      registerTerminalPath(targets.readme.terminalPath, "file");
+
+      const publish = await publishUserlandApp({
+        channel,
+        appId,
+        manifest,
+        moduleBase64: TERMINAL_APP_TEMPLATE_WASM_BASE64,
+        manifestPath: targets.manifest.kernelPath,
+        modulePath: targets.module.kernelPath,
+      });
+      return {
+        appId,
+        channel,
+        workspace: {
+          root: targets.root.terminalPath,
+          manifest: targets.manifest.terminalPath,
+          module: targets.module.terminalPath,
+          readme: targets.readme.terminalPath,
+        },
+        publish,
+      };
+    }
+    case "app.publish": {
+      const appId = normalizeTerminalAppId(requireArg(1, "appId"), "app.publish appId");
+      const channel = normalizeTerminalChannel(tokens[2] ?? DEFAULT_USER_CHANNEL, "app.publish channel");
+      const targets = resolveUserlandAppTargets(appId);
+
+      assertTerminalReadAccess(targets.manifest.terminalPath, "app.publish", "file");
+      assertTerminalReadAccess(targets.module.terminalPath, "app.publish", "file");
+      const manifestFile = await sendTerminalRequest("kernel.fs.read", {
+        path: targets.manifest.kernelPath,
+        encoding: "utf8",
+      });
+      const moduleFile = await sendTerminalRequest("kernel.fs.read", {
+        path: targets.module.kernelPath,
+        encoding: "base64",
+      });
+      registerTerminalPath(targets.manifest.terminalPath, "file");
+      registerTerminalPath(targets.module.terminalPath, "file");
+
+      let manifest;
+      try {
+        manifest = JSON.parse(manifestFile.data);
+      } catch (error) {
+        throw new Error(`app.publish: manifest parse failed: ${error.message}`);
+      }
+
+      const publish = await publishUserlandApp({
+        channel,
+        appId,
+        manifest,
+        moduleBase64: moduleFile.data,
+        manifestPath: targets.manifest.kernelPath,
+        modulePath: targets.module.kernelPath,
+      });
+      return {
+        appId,
+        channel,
+        workspace: {
+          manifest: targets.manifest.terminalPath,
+          module: targets.module.terminalPath,
+        },
+        publish,
       };
     }
     case "kill":
@@ -1371,6 +2087,9 @@ async function executeTerminalCommand(commandLine) {
         instanceId,
       });
       state.terminal.ownedInstances.delete(instanceId);
+      if (instanceId === state.terminal.editor.instanceId) {
+        resetTerminalEditorState();
+      }
       if (instanceId === state.terminal.instanceId) {
         state.terminal.instanceId = null;
         state.terminal.status = "stopped";
@@ -2575,6 +3294,215 @@ async function probePhase5() {
     ),
   );
 
+  const probeAppId = `user.phase5-probe-${Date.now()}`;
+  const probeChannel = DEFAULT_USER_CHANNEL;
+  const probeEditorChannel = DEFAULT_CHANNEL;
+  const probeWorkspaceRoot = `${TERMINAL_APP_WORKSPACE_DIR}/${probeAppId}`;
+  const probeManifestTerminalPath = `${probeWorkspaceRoot}/manifest.json`;
+  const probeManifestKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/manifest.json`);
+  const probeModuleKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/module.wasm`);
+  let spawnedProbeInstanceId = null;
+  try {
+    const createResult = await executeTerminalCommand(`app.create ${probeAppId} ${probeChannel}`);
+    const createdPackageRef = createResult?.publish?.packageRef ?? null;
+    const createOk =
+      createdPackageRef?.channel === probeChannel &&
+      createdPackageRef?.appId === probeAppId &&
+      typeof createdPackageRef?.manifestDigest === "string" &&
+      typeof createdPackageRef?.moduleDigest === "string";
+    checks.push(
+      makeProbeCheck(
+        "Terminal app.create scaffold + publish",
+        createOk,
+        safeStringify({
+          appId: probeAppId,
+          channel: probeChannel,
+          packageRef: createdPackageRef,
+        }),
+      ),
+    );
+
+    const manifestRead = await sendTerminalRequest("kernel.fs.read", {
+      path: probeManifestKernelPath,
+      encoding: "utf8",
+    });
+    const moduleRead = await sendTerminalRequest("kernel.fs.read", {
+      path: probeModuleKernelPath,
+      encoding: "base64",
+    });
+    let parsedManifest = null;
+    try {
+      parsedManifest = JSON.parse(manifestRead.data);
+    } catch (_error) {
+      parsedManifest = null;
+    }
+    const workspaceFilesOk = parsedManifest?.id === probeAppId && typeof moduleRead.data === "string" && moduleRead.data.length > 0;
+    checks.push(
+      makeProbeCheck(
+        "Terminal scaffold files persisted",
+        workspaceFilesOk,
+        `manifestId=${parsedManifest?.id ?? "invalid"}, moduleBase64Bytes=${moduleRead.data?.length ?? 0}`,
+      ),
+    );
+
+    const nanoResult = await executeTerminalCommand(`nano ${probeManifestTerminalPath} ${probeEditorChannel}`);
+    const nanoEditor = nanoResult?.editor ?? null;
+    const nanoOpenOk =
+      nanoEditor?.filePath === probeManifestTerminalPath &&
+      nanoEditor?.language === "json" &&
+      typeof nanoEditor?.instanceId === "string" &&
+      nanoEditor.instanceId.length > 0;
+    checks.push(
+      makeProbeCheck(
+        "Terminal nano editor open",
+        nanoOpenOk,
+        safeStringify(nanoEditor),
+      ),
+    );
+
+    let nanoSaveResult = null;
+    let nanoCloseResult = null;
+    let nanoPersistedOk = false;
+    if (nanoOpenOk) {
+      let editedManifest = null;
+      try {
+        editedManifest = JSON.parse(terminalEditorInput?.value ?? "");
+      } catch (_error) {
+        editedManifest = null;
+      }
+      const editedManifestValid = Boolean(editedManifest && typeof editedManifest === "object");
+      checks.push(
+        makeProbeCheck(
+          "Terminal nano buffer parse/edit",
+          editedManifestValid,
+          `editableJson=${editedManifestValid}`,
+        ),
+      );
+
+      if (editedManifestValid) {
+        editedManifest.description = `Updated by phase5 nano probe (${probeAppId}).`;
+        const editedBuffer = `${JSON.stringify(editedManifest, null, 2)}\n`;
+        if (terminalEditorInput) {
+          terminalEditorInput.value = editedBuffer;
+          terminalEditorInput.dispatchEvent(new Event("input", {
+            bubbles: true,
+          }));
+        }
+        const dirtyStateOk = state.terminal.editor.dirty === true;
+        checks.push(
+          makeProbeCheck(
+            "Terminal nano dirty state",
+            dirtyStateOk,
+            `dirty=${state.terminal.editor.dirty}`,
+          ),
+        );
+
+        nanoSaveResult = await executeTerminalCommand("editor.save");
+        const saveOk = nanoSaveResult?.filePath === probeManifestTerminalPath && nanoSaveResult?.dirty === false;
+        checks.push(
+          makeProbeCheck(
+            "Terminal nano save",
+            saveOk,
+            safeStringify({
+              filePath: nanoSaveResult?.filePath,
+              dirty: nanoSaveResult?.dirty,
+              instanceId: nanoSaveResult?.instanceId,
+            }),
+          ),
+        );
+
+        const manifestAfterNanoSave = await sendTerminalRequest("kernel.fs.read", {
+          path: probeManifestKernelPath,
+          encoding: "utf8",
+        });
+        let parsedAfterNanoSave = null;
+        try {
+          parsedAfterNanoSave = JSON.parse(manifestAfterNanoSave.data);
+        } catch (_error) {
+          parsedAfterNanoSave = null;
+        }
+        nanoPersistedOk =
+          parsedAfterNanoSave?.description === editedManifest.description &&
+          parsedAfterNanoSave?.id === probeAppId;
+        checks.push(
+          makeProbeCheck(
+            "Terminal nano persisted file update",
+            nanoPersistedOk,
+            `description=${parsedAfterNanoSave?.description ?? "invalid"}`,
+          ),
+        );
+
+        nanoCloseResult = await executeTerminalCommand("editor.close");
+        const closeOk = nanoCloseResult?.closed === true && state.terminal.editor.instanceId === null;
+        checks.push(
+          makeProbeCheck(
+            "Terminal nano close",
+            closeOk,
+            safeStringify(nanoCloseResult),
+          ),
+        );
+      }
+    }
+
+    const runResult = await executeTerminalCommand(`run ${probeAppId} ${probeChannel}`);
+    spawnedProbeInstanceId = runResult?.spawn?.instanceId ?? null;
+    const runOk =
+      typeof spawnedProbeInstanceId === "string" &&
+      runResult?.spawn?.appId === probeAppId &&
+      runResult?.install?.channel === probeChannel;
+    checks.push(
+      makeProbeCheck(
+        "Terminal run for published app",
+        runOk,
+        safeStringify(runResult?.spawn ?? null),
+      ),
+    );
+
+    const packageState = await sendTerminalRequest("kernel.packages.list", {});
+    const indexed = Array.isArray(packageState.installs)
+      ? packageState.installs.some((entry) => entry.channel === probeChannel && entry.appId === probeAppId)
+      : false;
+    checks.push(makeProbeCheck("Published app visible in package index", indexed, `appId=${probeAppId}`));
+  } catch (error) {
+    checks.push(
+      makeProbeCheck(
+        "Terminal app factory flow",
+        false,
+        summarizeProbeError(error),
+      ),
+    );
+  } finally {
+    if (typeof spawnedProbeInstanceId === "string") {
+      try {
+        await sendTerminalRequest("kernel.stop", {
+          instanceId: spawnedProbeInstanceId,
+        });
+      } catch (_error) {
+        // Probe cleanup should not fail the phase by itself.
+      }
+      state.terminal.ownedInstances.delete(spawnedProbeInstanceId);
+    }
+
+    if (
+      typeof state.terminal.editor.instanceId === "string" &&
+      state.terminal.editor.filePath === probeManifestTerminalPath
+    ) {
+      try {
+        await closeTerminalEditorSession({
+          discardUnsaved: true,
+        });
+      } catch (_error) {
+        // Probe cleanup should not fail the phase by itself.
+      }
+    }
+
+    try {
+      await executeTerminalCommand(`rm -r ${probeWorkspaceRoot}`);
+    } catch (_error) {
+      // Probe cleanup should not fail the phase by itself.
+    }
+  }
+
   const sessionCountBefore = state.windowModel.listSessions().length;
   let probeSessionRoundtrip = false;
   try {
@@ -2851,6 +3779,11 @@ function handleKernelEvent(envelope) {
             state.terminal.status = status;
             state.terminal.instanceId = null;
           }
+        }
+        if (state.terminal.editor.instanceId === instanceId && status !== "running") {
+          appendTerminalOutput(`# editor session ended: ${instanceId} (${status})`);
+          state.terminal.ownedInstances.delete(instanceId);
+          resetTerminalEditorState();
         }
       }
       renderWindowState();
@@ -3338,6 +4271,96 @@ terminalCommandInput.addEventListener("keydown", (event) => {
     event.preventDefault();
     moveTerminalHistory(1);
   }
+});
+
+async function runTerminalEditorAction(title, action) {
+  setTerminalBusy(true);
+  try {
+    const result = await action();
+    appendTerminalOutput(`# ${title}`);
+    appendTerminalOutput(safeStringify(result));
+    renderInspect(`Terminal: ${title}`, result);
+  } catch (error) {
+    appendTerminalOutput(`! ${error.message}`);
+    appendLog("editor", `${title} failed: ${error.message}`, "error");
+  } finally {
+    setTerminalBusy(false);
+  }
+}
+
+terminalEditorInput?.addEventListener("input", () => {
+  if (!state.terminal.editor.instanceId) {
+    return;
+  }
+  const nextBuffer = terminalEditorInput.value ?? "";
+  state.terminal.editor.buffer = nextBuffer;
+  state.terminal.editor.dirty = nextBuffer !== state.terminal.editor.savedBuffer;
+  renderTerminalEditorPreview();
+  renderTerminalEditorState();
+});
+
+terminalEditorInput?.addEventListener("keydown", (event) => {
+  if (!state.terminal.editor.instanceId) {
+    return;
+  }
+
+  const modifier = event.ctrlKey || event.metaKey;
+  if (!modifier) {
+    return;
+  }
+
+  if (TERMINAL_EDITOR_SAVE_SHORTCUTS.includes(event.key)) {
+    event.preventDefault();
+    void runTerminalEditorAction("editor.save", () =>
+      saveTerminalEditorSession({
+        closeAfterSave: false,
+      }),
+    );
+    return;
+  }
+
+  if (TERMINAL_EDITOR_SAVE_AND_CLOSE_SHORTCUTS.includes(event.key)) {
+    event.preventDefault();
+    void runTerminalEditorAction("editor.save+close", () =>
+      saveTerminalEditorSession({
+        closeAfterSave: true,
+      }),
+    );
+    return;
+  }
+
+  if (TERMINAL_EDITOR_DISCARD_SHORTCUTS.includes(event.key)) {
+    event.preventDefault();
+    void runTerminalEditorAction("editor.close --discard", () =>
+      closeTerminalEditorSession({
+        discardUnsaved: true,
+      }),
+    );
+  }
+});
+
+terminalEditorSaveButton?.addEventListener("click", () => {
+  void runTerminalEditorAction("editor.save", () =>
+    saveTerminalEditorSession({
+      closeAfterSave: false,
+    }),
+  );
+});
+
+terminalEditorSaveCloseButton?.addEventListener("click", () => {
+  void runTerminalEditorAction("editor.save+close", () =>
+    saveTerminalEditorSession({
+      closeAfterSave: true,
+    }),
+  );
+});
+
+terminalEditorCloseButton?.addEventListener("click", () => {
+  void runTerminalEditorAction("editor.close --discard", () =>
+    closeTerminalEditorSession({
+      discardUnsaved: true,
+    }),
+  );
 });
 
 setStatus("booting", "Booting kernel worker...");

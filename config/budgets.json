@@ -1,10 +1,10 @@
 {
   "schema": "web-kernel.budgets.v1",
-  "version": "2026-02-08",
+  "version": "2026-02-08-editor",
   "limits": {
     "dist/index.html": 20000,
     "dist/service-worker.js": 8192,
-    "dist/shell/loader.js": 122880,
+    "dist/shell/loader.js": 139264,
     "dist/shell/windowing.js": 20480,
     "dist/shared/ipc.js": 6144,
     "dist/shared/shared-memory-ipc.js": 12288,
@@ -28,7 +28,7 @@
         "dist/shell/loader.js",
         "dist/shell/windowing.js"
       ],
-      "maxBytes": 163840
+      "maxBytes": 172032
     }
   }
 }

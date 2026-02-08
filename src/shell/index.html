@@ -303,6 +303,56 @@
         max-height: 38vh;
         font-family: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
       }
+
+      .terminal-editor {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 0.72rem;
+        background: rgba(255, 255, 255, 0.86);
+      }
+
+      .terminal-editor pre {
+        min-height: 220px;
+        max-height: 40vh;
+        margin-top: 0.35rem;
+      }
+
+      .terminal-editor textarea {
+        min-height: 220px;
+        font-family: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
+        line-height: 1.35;
+      }
+
+      .editor-grid {
+        display: grid;
+        gap: 0.55rem;
+      }
+
+      @media (min-width: 920px) {
+        .editor-grid {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+
+      .editor-token-key {
+        color: #6ee7b7;
+      }
+
+      .editor-token-keyword {
+        color: #fdba74;
+      }
+
+      .editor-token-string {
+        color: #bfdbfe;
+      }
+
+      .editor-token-number {
+        color: #f9a8d4;
+      }
+
+      .editor-token-comment {
+        color: #94a3b8;
+      }
     </style>
   </head>
   <body>
@@ -418,6 +468,31 @@
             <button id="terminal-clear-btn" type="button" class="warn">Clear Output</button>
           </div>
           <pre id="terminal-output" aria-live="polite">Terminal idle. Use `help` after boot.</pre>
+          <div id="terminal-editor" class="terminal-editor" hidden>
+            <div class="meta">
+              <p>Editor App: <strong id="terminal-editor-app">user.editor</strong></p>
+              <p>Editor Instance: <strong id="terminal-editor-instance">none</strong></p>
+              <p>File: <strong id="terminal-editor-file">none</strong></p>
+              <p>Language: <strong id="terminal-editor-language">text</strong></p>
+              <p>Dirty: <strong id="terminal-editor-dirty">clean</strong></p>
+            </div>
+            <p class="hint">Shortcuts: Ctrl/Cmd+S save, Ctrl/Cmd+Q save+close, Ctrl/Cmd+X discard+close.</p>
+            <div class="editor-grid">
+              <label>
+                Buffer
+                <textarea id="terminal-editor-input" spellcheck="false"></textarea>
+              </label>
+              <div>
+                <h3>Syntax Preview</h3>
+                <pre id="terminal-editor-preview" aria-live="polite"></pre>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="terminal-editor-save-btn" type="button" class="alt" disabled>Save</button>
+              <button id="terminal-editor-save-close-btn" type="button" disabled>Save &amp; Close</button>
+              <button id="terminal-editor-close-btn" type="button" class="warn" disabled>Discard &amp; Close</button>
+            </div>
+          </div>
         </div>
       </section>
 

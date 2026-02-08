@@ -1,0 +1,8 @@
+{
+  "id": "user.editor",
+  "name": "Userland Nano Editor",
+  "version": "0.1.0",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc", "proc"],
+  "description": "A nano-like userland text editor spawned from the terminal with syntax-highlighted editing and save support."
+}

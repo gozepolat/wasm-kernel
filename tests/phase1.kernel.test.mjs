@@ -222,7 +222,7 @@ test("phase1: ipc send/recv with handle transfer rules", async () => {
   assert.equal(pingWithoutIpc.error.code, "E_CAPABILITY");
 });
 
-test("phase1: proc capability grants userland terminal inspection and fs access", async () => {
+test("phase1: proc capability grants userland terminal inspection, fs access, and package publish", async () => {
   const { runtime, outbound } = createRuntime();
 
   await boot(runtime, outbound);
@@ -272,6 +272,66 @@ test("phase1: proc capability grants userland terminal inspection and fs access"
   });
   assert.equal(readFromTerminal.ok, true);
   assert.equal(readFromTerminal.result.data, "hello-terminal");
+
+  const publishFromTerminal = await invoke(runtime, outbound, {
+    from: terminal.instanceId,
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId: "user.phase1-terminal",
+      manifest: {
+        id: "user.phase1-terminal",
+        name: "Phase1 Terminal Publish",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: "AGFzbQEAAAA=",
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(publishFromTerminal.ok, true);
+  assert.equal(publishFromTerminal.result.packageRef.appId, "user.phase1-terminal");
+
+  const spawnFromTerminal = await invoke(runtime, outbound, {
+    from: terminal.instanceId,
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publishFromTerminal.result.packageRef,
+    },
+  });
+  assert.equal(spawnFromTerminal.ok, true);
+  assert.equal(spawnFromTerminal.result.appId, "user.phase1-terminal");
+});
+
+test("phase1: userland editor package can read and write files via proc rights", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+  const editor = await spawn(runtime, outbound, "user.editor");
+  assert.deepEqual(editor.capabilities, ["log", "ipc", "proc"]);
+
+  const writeFromEditor = await invoke(runtime, outbound, {
+    from: editor.instanceId,
+    method: "kernel.fs.write",
+    payload: {
+      path: "/data/editor/probe.txt",
+      data: "editor-write-ok",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(writeFromEditor.ok, true);
+
+  const readFromEditor = await invoke(runtime, outbound, {
+    from: editor.instanceId,
+    method: "kernel.fs.read",
+    payload: {
+      path: "/data/editor/probe.txt",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(readFromEditor.ok, true);
+  assert.equal(readFromEditor.result.data, "editor-write-ok");
 });
 
 test("phase1: quotas for memory pages, ipc queue depth, and message size", async () => {

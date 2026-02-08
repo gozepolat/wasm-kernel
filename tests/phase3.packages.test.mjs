@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { createEnvelope } from "../src/shared/ipc.js";
@@ -135,6 +136,11 @@ async function createBootedRuntime({
   });
   await boot(runtime, outbound);
   return { runtime, outbound };
+}
+
+async function readTemplateWasmBase64() {
+  const bytes = await readFile(new URL("../src/apps/demo-app.wasm", import.meta.url));
+  return Buffer.from(bytes).toString("base64");
 }
 
 test("phase3: package resolve/install uses channel pointers and digest-addressed /pkg paths", async () => {
@@ -504,4 +510,131 @@ test("phase3: pointer artifact URLs enforce immutable digest-addressed http(s) p
   });
   assert.equal(mismatchedDigestPath.ok, false);
   assert.equal(mismatchedDigestPath.error.code, "E_PACKAGE_POINTER");
+});
+
+test("phase3: package publish supports local userland apps without channel pointers", async () => {
+  const { runtime, outbound } = await createBootedRuntime({
+    storageNamespace: nextNamespace("p3-local-publish"),
+  });
+  const moduleBase64 = await readTemplateWasmBase64();
+  const appId = "user.hello-local";
+  const channel = "user";
+  const manifest = {
+    id: appId,
+    name: "User Hello Local",
+    version: "0.1.0",
+    entry: "module.wasm",
+    requiredCapabilities: ["log", "ipc"],
+    description: "Published from terminal userland flow.",
+  };
+
+  const publish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel,
+      appId,
+      manifest,
+      module: moduleBase64,
+      moduleEncoding: "base64",
+      manifestSource: "/data/home/user_id/apps/user.hello-local/manifest.json",
+      moduleSource: "/data/home/user_id/apps/user.hello-local/module.wasm",
+    },
+  });
+  assert.equal(publish.ok, true);
+  assert.equal(publish.result.packageRef.channel, channel);
+  assert.equal(publish.result.packageRef.appId, appId);
+  assert.match(publish.result.packageRef.manifestDigest, /^[a-f0-9]{64}$/);
+  assert.match(publish.result.packageRef.moduleDigest, /^[a-f0-9]{64}$/);
+
+  const republish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel,
+      appId,
+      manifest,
+      module: moduleBase64,
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(republish.ok, true);
+  assert.equal(republish.result.reusedAll, true);
+
+  const packages = await invoke(runtime, outbound, {
+    method: "kernel.packages.list",
+    payload: {},
+  });
+  assert.equal(packages.ok, true);
+  const installEntry = packages.result.installs.find((entry) => entry.channel === channel && entry.appId === appId);
+  assert.ok(installEntry, "expected local published app in package index");
+
+  const spawn = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publish.result.packageRef,
+    },
+  });
+  assert.equal(spawn.ok, true);
+  assert.equal(spawn.result.appId, appId);
+});
+
+test("phase3: package publish is capability-gated and rejects invalid Wasm payloads", async () => {
+  const { runtime, outbound } = await createBootedRuntime({
+    storageNamespace: nextNamespace("p3-local-publish-guardrails"),
+  });
+
+  const installed = await invoke(runtime, outbound, {
+    method: "kernel.package.install",
+    payload: {
+      channel: "stable",
+      appId: "demo.ping-logger",
+    },
+  });
+  assert.equal(installed.ok, true);
+
+  const spawned = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: installed.result.packageRef,
+    },
+  });
+  assert.equal(spawned.ok, true);
+
+  const deniedPublish = await invoke(runtime, outbound, {
+    from: spawned.result.instanceId,
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId: "user.denied",
+      manifest: {
+        id: "user.denied",
+        name: "Denied",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: "AGFzbQEAAAA=",
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(deniedPublish.ok, false);
+  assert.equal(deniedPublish.error.code, "E_CAPABILITY");
+
+  const invalidWasm = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId: "user.invalid-wasm",
+      manifest: {
+        id: "user.invalid-wasm",
+        name: "Invalid Wasm",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log"],
+      },
+      module: Buffer.from("not-wasm", "utf8").toString("base64"),
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(invalidWasm.ok, false);
+  assert.equal(invalidWasm.error.code, "E_ARTIFACT");
 });

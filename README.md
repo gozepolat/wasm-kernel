@@ -46,6 +46,34 @@ Baseline guardrails are now enforced in the default build/test loop:
   - Default unsigned install policy in baseline mode.
   - Stable channel digest-addressed URL invariants.
   - Versioned budget configuration presence for critical assets.
+- Phase 6 hardening lane coverage in `tests/phase6.hardening-lanes.test.mjs` verifies:
+  - Browser matrix + release checklist config integrity.
+  - Storage eviction recovery (`/pkg` re-fetch + `/data` import restore).
+  - Channel rollback rehearsal with immutable artifact reuse.
+  - Signature key rotation/revocation stale-signature rejection behavior.
+
+## Hardening drills
+
+Operational drill and release-gate assets:
+
+- Browser matrix definition: `config/browser-matrix.json`
+- Release gate checklist: `config/release-checklist.json` and `RELEASE_CHECKLIST.md`
+- Release signature policy baseline: `config/signature-policy.release.json`
+- Trust-store/policy validator: `tools/validate-signature-policy.mjs`
+
+Run drill commands:
+
+```bash
+./scripts/storage_eviction_drill.sh
+./scripts/rehearse_channel_rollback.sh
+./scripts/validate_signature_policy.sh config/signature-policy.release.json
+```
+
+Or run all Phase 6 hardening drills:
+
+```bash
+./run.sh hardening
+```
 
 ## Phase debugger UI
 
@@ -62,17 +90,32 @@ Phase probe coverage:
 - Phase 2: storage mounts, persistence status, `/tmp` behavior, `/pkg` immutability, export/import path
 - Phase 3: channel resolution, digest install/index, spawn source restriction, service worker path
 - Phase 4: net handles/policies, HTTP/WS policy enforcement, live HTTP path, net observability
-- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, window model transitions
+- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, terminal app factory (`app.create`/`app.publish`/`run`), terminal editor flow (`nano`/save/close), and window model transitions
 
 ## Userland terminal CLI
 
 The shell now includes a `Userland Terminal` panel backed by the `user.terminal` package in `channels/stable.json`.
 
 - Terminal app manifest: `src/apps/terminal.manifest.json`
+- Editor app manifest: `src/apps/editor.manifest.json`
 - Required capabilities: `log`, `ipc`, `proc`
 - CLI requests execute from the terminal app principal (not ambient shell authority)
-- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
+- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`), userland app authoring (`app.create`, `app.publish`), and terminal editor controls (`nano`, `editor.save`, `editor.close`, `editor.status`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
 - Linux-style permission guardrails are enforced for terminal fs operations (owner/group/mode checks with `EACCES`/`EPERM` semantics).
+- `app.create <appId> [channel]` scaffolds `/home/user_id/apps/<appId>/` and publishes the app through `kernel.package.publish`.
+- `app.publish <appId> [channel]` republishes edited scaffold files (`manifest.json`, `module.wasm`) into digest-addressed `/pkg` artifacts.
+- `run <appId> [channel]` now falls back to locally installed package refs if pointer fetch/resolve fails (useful for local/offline user apps).
+- `nano <path> [channel]` installs/spawns `user.editor`, opens an editor buffer, and allows save/close with keyboard shortcuts (`Ctrl/Cmd+S`, `Ctrl/Cmd+Q`, `Ctrl/Cmd+X`).
+- The editor provides simple syntax-highlighted preview (`json`, `javascript`, `markdown`, fallback text) and saves files through capability-gated kernel fs APIs.
+
+Example flow:
+
+```bash
+app.create user.hello user
+nano /home/user_id/apps/user.hello/manifest.json
+editor.save
+run user.hello user
+```
 
 ## State diagrams
 
@@ -141,6 +184,8 @@ stateDiagram-v2
 
 - Shell window/session model persists layout in `/data/shell/layout.v1.json`.
 - Userland terminal package (`user.terminal`) provides a command line bridge for runtime/package/fs operations.
+- Userland editor package (`user.editor`) is spawned from terminal `nano` for local text editing with simple syntax highlighting.
+- Local userland app publishing is available through `kernel.package.publish` (capability-gated by `proc:spawn`).
 - Signature metadata fields supported in pointers/manifests: `sig`, `keyId`, `alg`.
 - Performance mode requires cross-origin isolation; fallback transport remains `postMessage`.
 - COOP/COEP deployment templates:

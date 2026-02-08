@@ -32,6 +32,7 @@ const DEFAULT_MAX_WS_MESSAGE_BYTES = 32 * 1024;
 const DEFAULT_WS_CONNECT_TIMEOUT_MS = 5_000;
 const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
 const DEFAULT_CHANNEL = "stable";
+const DEFAULT_LOCAL_CHANNEL = "user";
 const DEFAULT_APP_ID = "demo.ping-logger";
 const SHA256_PREFIX = "sha256:";
 const PACKAGE_URL_PROTOCOLS = Object.freeze(["http:", "https:"]);
@@ -1516,6 +1517,60 @@ export class KernelRuntime {
     };
   }
 
+  resolvePackagePublishRequest(payload, methodName = "kernel.package.publish") {
+    const request = ensurePayloadObject(payload, methodName);
+    let manifestPayload;
+    let manifestBytes;
+    if (typeof request.manifest === "string") {
+      manifestBytes = TEXT_ENCODER.encode(request.manifest);
+      try {
+        manifestPayload = JSON.parse(request.manifest);
+      } catch (error) {
+        throw new KernelError("E_MANIFEST", `${methodName} manifest must be valid JSON`, normalizeKernelError(error));
+      }
+    } else if (isPlainObject(request.manifest)) {
+      manifestPayload = cloneSerializable(request.manifest);
+      manifestBytes = TEXT_ENCODER.encode(JSON.stringify(manifestPayload, null, 2));
+    } else {
+      throw new KernelError("E_MANIFEST", `${methodName} manifest must be an object or JSON string`);
+    }
+
+    const manifest = ensureManifest(manifestPayload);
+    const appId = ensureNonEmptyString(request.appId ?? manifest.id, `${methodName} appId`, "E_PACKAGE");
+    if (manifest.id !== appId) {
+      throw new KernelError("E_MANIFEST", `${methodName} appId must match manifest.id`, {
+        appId,
+        manifestId: manifest.id,
+      });
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(request, "module")) {
+      throw new KernelError("E_ARTIFACT", `${methodName} requires payload.module`);
+    }
+    const moduleEncoding = this.resolveFsEncoding(request.moduleEncoding ?? "base64", `${methodName} moduleEncoding`);
+    const moduleBytes = this.coerceFsWriteBytes(request.module, moduleEncoding, `${methodName} module`);
+    const channel = ensureChannelName(request.channel ?? DEFAULT_LOCAL_CHANNEL, `${methodName} channel`, "E_PACKAGE");
+    const manifestSource = typeof request.manifestSource === "string" && request.manifestSource.length > 0 ? request.manifestSource : null;
+    const moduleSource = typeof request.moduleSource === "string" && request.moduleSource.length > 0 ? request.moduleSource : null;
+    const moduleSignature = normalizeOptionalSignatureMetadata(
+      request.moduleSignature,
+      `${methodName} moduleSignature`,
+      "E_PACKAGE",
+    );
+
+    return {
+      channel,
+      appId,
+      manifest,
+      manifestBytes,
+      moduleBytes,
+      manifestSignature: manifest.signature ?? null,
+      moduleSignature,
+      manifestSource,
+      moduleSource,
+    };
+  }
+
   normalizeResolvedPackage(pointer, { channel, appId, pointerUrl }) {
     if (!isPlainObject(pointer)) {
       throw new KernelError("E_PACKAGE_POINTER", "Channel pointer must be a JSON object");
@@ -1672,6 +1727,9 @@ export class KernelRuntime {
       case "kernel.package.resolve":
         this.assertPrincipalRight(from, "proc", "inspect", method);
         return this.handlePackageResolve(payload);
+      case "kernel.package.publish":
+        this.assertPrincipalRight(from, "proc", "spawn", method);
+        return this.handlePackagePublish(payload);
       case "kernel.package.install":
         this.assertPrincipalRight(from, "proc", "spawn", method);
         return this.handlePackageInstall(payload);
@@ -1908,6 +1966,108 @@ export class KernelRuntime {
       this.emitPackageEvent("package.install.failed", {
         appId: resolved?.appId ?? null,
         channel: resolved?.channel ?? null,
+        code: normalized.code,
+        message: normalized.message,
+      });
+      throw error;
+    }
+  }
+
+  async handlePackagePublish(payload) {
+    let published = null;
+    try {
+      await this.ensureStorageInitialized();
+      published = this.resolvePackagePublishRequest(payload, "kernel.package.publish");
+      const manifestDigest = await sha256DigestHex(published.manifestBytes);
+      const moduleDigest = await sha256DigestHex(published.moduleBytes);
+
+      try {
+        await WebAssembly.compile(toArrayBuffer(published.moduleBytes));
+      } catch (error) {
+        throw new KernelError(
+          "E_ARTIFACT",
+          `kernel.package.publish module is not valid Wasm: ${normalizeError(error).message}`,
+          normalizeKernelError(error),
+        );
+      }
+
+      await this.verifyArtifactDigest({
+        bytes: published.manifestBytes,
+        expectedDigest: manifestDigest,
+        label: "published manifest",
+        metadata: {
+          appId: published.appId,
+          channel: published.channel,
+        },
+      });
+      await this.verifyArtifactDigest({
+        bytes: published.moduleBytes,
+        expectedDigest: moduleDigest,
+        label: "published module",
+        metadata: {
+          appId: published.appId,
+          channel: published.channel,
+        },
+      });
+
+      const installResult = await this.storage.installPackageArtifacts({
+        channel: published.channel,
+        appId: published.appId,
+        pointerUrl: null,
+        manifestUrl: published.manifestSource,
+        moduleUrl: published.moduleSource,
+        artifacts: [
+          {
+            kind: "manifest",
+            digest: manifestDigest,
+            bytes: published.manifestBytes,
+            sourceUrl: published.manifestSource,
+            signature: published.manifestSignature,
+          },
+          {
+            kind: "module",
+            digest: moduleDigest,
+            bytes: published.moduleBytes,
+            sourceUrl: published.moduleSource,
+            signature: published.moduleSignature,
+          },
+        ],
+      });
+
+      this.emitPackageEvent("package.publish.complete", {
+        appId: published.appId,
+        channel: published.channel,
+        manifestDigest: `${SHA256_PREFIX}${manifestDigest}`,
+        moduleDigest: `${SHA256_PREFIX}${moduleDigest}`,
+        reusedAll: installResult.reusedAll,
+        persisted: installResult.persisted,
+      });
+
+      return {
+        channel: published.channel,
+        appId: published.appId,
+        manifestDigest,
+        moduleDigest,
+        packageRef: {
+          channel: published.channel,
+          appId: published.appId,
+          manifestDigest,
+          moduleDigest,
+        },
+        signatures: {
+          manifest: cloneSerializable(published.manifestSignature),
+          module: cloneSerializable(published.moduleSignature),
+        },
+        install: installResult.install,
+        artifacts: installResult.artifacts,
+        reusedAll: installResult.reusedAll,
+        persisted: installResult.persisted,
+      };
+    } catch (error) {
+      const normalized = normalizeKernelError(error);
+      this.emitPackageEvent("package.publish.failed", {
+        appId: published?.appId ?? null,
+        channel: published?.channel ?? null,
         code: normalized.code,
         message: normalized.message,
       });

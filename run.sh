@@ -10,13 +10,14 @@ MODE="${1:-loop}"
 
 usage() {
   cat <<EOF
-Usage: ./run.sh [loop|test|build|serve|serve-performance|clean]
+Usage: ./run.sh [loop|test|build|serve|serve-performance|hardening|clean]
 
   loop   Build and run smoke tests in Docker (default)
   test   Alias for loop
   build  Build dist locally inside a disposable Node container
   serve  Build runtime image and serve dist on http://localhost:${PORT}
   serve-performance  Serve dist with COOP/COEP headers for performance mode on http://localhost:${PORT}
+  hardening  Run Phase 6 hardening drill scripts (storage eviction, rollback rehearsal, signature policy validation)
   clean  Remove local dist output
 EOF
 }
@@ -96,6 +97,12 @@ case "${MODE}" in
     else
       docker run --rm -p "${SERVE_PORT}:8080" "${IMAGE_NAME}:runtime"
     fi
+    ;;
+  hardening)
+    echo "[run.sh] running phase6 hardening drills"
+    "${ROOT_DIR}/scripts/storage_eviction_drill.sh"
+    "${ROOT_DIR}/scripts/rehearse_channel_rollback.sh"
+    "${ROOT_DIR}/scripts/validate_signature_policy.sh" "config/signature-policy.release.json"
     ;;
   clean)
     echo "[run.sh] removing dist"

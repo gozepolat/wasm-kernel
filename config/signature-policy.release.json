@@ -1,0 +1,11 @@
+{
+  "defaultMode": "allow-unsigned",
+  "trustedKeys": {
+    "publisher-placeholder": {
+      "alg": "HS256",
+      "keyBase64": "cGxhY2Vob2xkZXI="
+    }
+  },
+  "channels": {},
+  "apps": {}
+}

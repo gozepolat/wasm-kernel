@@ -1,0 +1,67 @@
+{
+  "schema": "web-kernel.browser-matrix.v1",
+  "version": "2026-02-08",
+  "gates": [
+    {
+      "id": "phase0.boot-ipc",
+      "description": "Worker boot handshake, one-worker baseline, and IPC round-trip."
+    },
+    {
+      "id": "phase2.storage",
+      "description": "Storage mount selection, persistence status, and data export/import roundtrip."
+    },
+    {
+      "id": "phase3.packages-offline",
+      "description": "Channel resolve/install, digest verification, and offline spawn after warm cache."
+    },
+    {
+      "id": "phase4.network",
+      "description": "Capability-gated HTTP/WebSocket allow and deny paths."
+    },
+    {
+      "id": "phase6.storage-eviction-recovery",
+      "description": "/pkg re-fetch and /data import restore after simulated storage eviction."
+    }
+  ],
+  "browsers": {
+    "chromium": {
+      "channel": "stable",
+      "minimumVersion": "122",
+      "requiredGates": [
+        "phase0.boot-ipc",
+        "phase2.storage",
+        "phase3.packages-offline",
+        "phase4.network",
+        "phase6.storage-eviction-recovery"
+      ]
+    },
+    "firefox": {
+      "channel": "stable",
+      "minimumVersion": "123",
+      "requiredGates": [
+        "phase0.boot-ipc",
+        "phase2.storage",
+        "phase3.packages-offline",
+        "phase4.network",
+        "phase6.storage-eviction-recovery"
+      ]
+    },
+    "safari": {
+      "channel": "stable",
+      "minimumVersion": "17.4",
+      "requiredGates": [
+        "phase0.boot-ipc",
+        "phase2.storage",
+        "phase3.packages-offline",
+        "phase4.network",
+        "phase6.storage-eviction-recovery"
+      ]
+    }
+  },
+  "execution": {
+    "baselineServeCommand": "./run.sh serve",
+    "performanceServeCommand": "./run.sh serve-performance",
+    "probeWorkflow": "Use shell Phase Debugger and targeted drill scripts for each required gate.",
+    "evidenceArtifact": "artifacts/browser-matrix-report.json"
+  }
+}

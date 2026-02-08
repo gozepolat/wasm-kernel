@@ -8,10 +8,17 @@ const distDir = resolve(rootDir, "dist");
 const appsDistDir = resolve(distDir, "apps");
 const channelsDistDir = resolve(distDir, "channels");
 const budgetsPath = resolve(rootDir, "config/budgets.json");
+const browserMatrixPath = resolve(rootDir, "config/browser-matrix.json");
+const releaseChecklistPath = resolve(rootDir, "config/release-checklist.json");
+const signaturePolicyPath = resolve(rootDir, "config/signature-policy.release.json");
 
 const CHANNEL_SCHEMA = "web-kernel.channel.v1";
 const BUDGET_SCHEMA = "web-kernel.budgets.v1";
+const BROWSER_MATRIX_SCHEMA = "web-kernel.browser-matrix.v1";
+const RELEASE_CHECKLIST_SCHEMA = "web-kernel.release-checklist.v1";
 const SHA256_FIELD_PATTERN = /^sha256:([a-f0-9]{64})$/i;
+const SIGNATURE_POLICY_MODES = new Set(["allow-unsigned", "require-trusted"]);
+const SIGNATURE_POLICY_ALGORITHMS = new Set(["HS256", "HMAC-SHA256"]);
 
 async function copyTree(source, target) {
   await cp(source, target, { recursive: true });
@@ -177,6 +184,13 @@ function ensurePositiveInteger(value, fieldName) {
   return value;
 }
 
+function ensureNonEmptyString(value, fieldName) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  return value;
+}
+
 async function resolveFileSizeBytes(relativePathFromRoot) {
   const absolutePath = resolve(rootDir, relativePathFromRoot);
   const stats = await stat(absolutePath);
@@ -236,6 +250,193 @@ async function validateBudgets() {
   return { fileLimitCount, groupLimitCount };
 }
 
+function normalizeSignaturePolicyRule(ruleRaw, fieldName, trustedKeyIds) {
+  const rule = asObject(ruleRaw, fieldName);
+  const mode = ensureNonEmptyString(rule.mode ?? "allow-unsigned", `${fieldName}.mode`);
+  if (!SIGNATURE_POLICY_MODES.has(mode)) {
+    throw new Error(`${fieldName}.mode must be one of: ${Array.from(SIGNATURE_POLICY_MODES).join(", ")}`);
+  }
+
+  let allowedKeyIds = null;
+  if (rule.allowedKeyIds !== undefined && rule.allowedKeyIds !== null) {
+    if (!Array.isArray(rule.allowedKeyIds) || rule.allowedKeyIds.length === 0) {
+      throw new Error(`${fieldName}.allowedKeyIds must be a non-empty string array when provided`);
+    }
+    allowedKeyIds = rule.allowedKeyIds.map((value, index) =>
+      ensureNonEmptyString(value, `${fieldName}.allowedKeyIds[${index}]`),
+    );
+    for (const keyId of allowedKeyIds) {
+      if (!trustedKeyIds.has(keyId)) {
+        throw new Error(`${fieldName}.allowedKeyIds references unknown trusted key '${keyId}'`);
+      }
+    }
+  }
+
+  if (mode === "require-trusted") {
+    const hasTrustedKeys = trustedKeyIds.size > 0;
+    const hasAllowedKeys = Array.isArray(allowedKeyIds) && allowedKeyIds.length > 0;
+    if (!hasTrustedKeys && !hasAllowedKeys) {
+      throw new Error(`${fieldName} requires trusted signatures but no trusted keys are configured`);
+    }
+  }
+}
+
+function validateSignaturePolicyConfig(rawPolicy) {
+  const policy = asObject(rawPolicy, "signature policy");
+  const defaultMode = ensureNonEmptyString(policy.defaultMode ?? "allow-unsigned", "signaturePolicy.defaultMode");
+  if (!SIGNATURE_POLICY_MODES.has(defaultMode)) {
+    throw new Error(
+      `signaturePolicy.defaultMode must be one of: ${Array.from(SIGNATURE_POLICY_MODES).join(", ")}`,
+    );
+  }
+
+  const trustedKeysRaw = asObject(policy.trustedKeys ?? {}, "signaturePolicy.trustedKeys");
+  const trustedKeyIds = new Set();
+  for (const [keyId, descriptorRaw] of Object.entries(trustedKeysRaw)) {
+    ensureNonEmptyString(keyId, "signaturePolicy.trustedKeys keyId");
+    const descriptor = asObject(descriptorRaw, `signaturePolicy.trustedKeys['${keyId}']`);
+    const alg = ensureNonEmptyString(
+      descriptor.alg ?? "HS256",
+      `signaturePolicy.trustedKeys['${keyId}'].alg`,
+    ).toUpperCase();
+    if (!SIGNATURE_POLICY_ALGORITHMS.has(alg)) {
+      throw new Error(
+        `signaturePolicy.trustedKeys['${keyId}'].alg must be one of: ${Array.from(
+          SIGNATURE_POLICY_ALGORITHMS,
+        ).join(", ")}`,
+      );
+    }
+    ensureNonEmptyString(
+      descriptor.keyBase64 ?? descriptor.key,
+      `signaturePolicy.trustedKeys['${keyId}'].keyBase64`,
+    );
+    trustedKeyIds.add(keyId);
+  }
+
+  const channels = asObject(policy.channels ?? {}, "signaturePolicy.channels");
+  for (const [channelName, rule] of Object.entries(channels)) {
+    ensureNonEmptyString(channelName, "signaturePolicy.channels key");
+    normalizeSignaturePolicyRule(rule, `signaturePolicy.channels['${channelName}']`, trustedKeyIds);
+  }
+
+  const apps = asObject(policy.apps ?? {}, "signaturePolicy.apps");
+  for (const [appRuleName, rule] of Object.entries(apps)) {
+    ensureNonEmptyString(appRuleName, "signaturePolicy.apps key");
+    normalizeSignaturePolicyRule(rule, `signaturePolicy.apps['${appRuleName}']`, trustedKeyIds);
+  }
+
+  return {
+    trustedKeyCount: trustedKeyIds.size,
+    channelRuleCount: Object.keys(channels).length,
+    appRuleCount: Object.keys(apps).length,
+  };
+}
+
+function validateBrowserMatrixConfig(rawMatrix) {
+  const matrix = asObject(rawMatrix, "browser matrix");
+  if (matrix.schema !== BROWSER_MATRIX_SCHEMA) {
+    throw new Error(`config/browser-matrix.json schema must be '${BROWSER_MATRIX_SCHEMA}'`);
+  }
+  ensureNonEmptyString(matrix.version, "browserMatrix.version");
+  if (!Array.isArray(matrix.gates) || matrix.gates.length === 0) {
+    throw new Error("browserMatrix.gates must be a non-empty array");
+  }
+  const gateIds = new Set();
+  for (const [index, gateRaw] of matrix.gates.entries()) {
+    const gate = asObject(gateRaw, `browserMatrix.gates[${index}]`);
+    const gateId = ensureNonEmptyString(gate.id, `browserMatrix.gates[${index}].id`);
+    ensureNonEmptyString(gate.description, `browserMatrix.gates[${index}].description`);
+    gateIds.add(gateId);
+  }
+
+  const browsers = asObject(matrix.browsers, "browserMatrix.browsers");
+  for (const browserName of ["chromium", "firefox", "safari"]) {
+    const browser = asObject(browsers[browserName], `browserMatrix.browsers['${browserName}']`);
+    ensureNonEmptyString(browser.channel, `browserMatrix.browsers['${browserName}'].channel`);
+    ensureNonEmptyString(browser.minimumVersion, `browserMatrix.browsers['${browserName}'].minimumVersion`);
+    if (!Array.isArray(browser.requiredGates) || browser.requiredGates.length === 0) {
+      throw new Error(`browserMatrix.browsers['${browserName}'].requiredGates must be a non-empty array`);
+    }
+    for (const [gateIndex, gateIdRaw] of browser.requiredGates.entries()) {
+      const gateId = ensureNonEmptyString(
+        gateIdRaw,
+        `browserMatrix.browsers['${browserName}'].requiredGates[${gateIndex}]`,
+      );
+      if (!gateIds.has(gateId)) {
+        throw new Error(`browserMatrix.browsers['${browserName}'] references unknown gate '${gateId}'`);
+      }
+    }
+  }
+
+  const execution = asObject(matrix.execution, "browserMatrix.execution");
+  ensureNonEmptyString(execution.baselineServeCommand, "browserMatrix.execution.baselineServeCommand");
+  ensureNonEmptyString(execution.performanceServeCommand, "browserMatrix.execution.performanceServeCommand");
+  ensureNonEmptyString(execution.probeWorkflow, "browserMatrix.execution.probeWorkflow");
+  ensureNonEmptyString(execution.evidenceArtifact, "browserMatrix.execution.evidenceArtifact");
+
+  return {
+    browserCount: Object.keys(browsers).length,
+    gateCount: gateIds.size,
+  };
+}
+
+function validateReleaseChecklistConfig(rawChecklist) {
+  const checklist = asObject(rawChecklist, "release checklist");
+  if (checklist.schema !== RELEASE_CHECKLIST_SCHEMA) {
+    throw new Error(`config/release-checklist.json schema must be '${RELEASE_CHECKLIST_SCHEMA}'`);
+  }
+  ensureNonEmptyString(checklist.version, "releaseChecklist.version");
+  if (!Array.isArray(checklist.gates) || checklist.gates.length === 0) {
+    throw new Error("releaseChecklist.gates must be a non-empty array");
+  }
+  const gateIds = new Set();
+  for (const [index, gateRaw] of checklist.gates.entries()) {
+    const gate = asObject(gateRaw, `releaseChecklist.gates[${index}]`);
+    const gateId = ensureNonEmptyString(gate.id, `releaseChecklist.gates[${index}].id`);
+    ensureNonEmptyString(gate.description, `releaseChecklist.gates[${index}].description`);
+    ensureNonEmptyString(gate.command, `releaseChecklist.gates[${index}].command`);
+    if (typeof gate.required !== "boolean") {
+      throw new Error(`releaseChecklist.gates[${index}].required must be boolean`);
+    }
+    gateIds.add(gateId);
+  }
+
+  const rollback = asObject(checklist.rollback, "releaseChecklist.rollback");
+  ensureNonEmptyString(rollback.decisionGate, "releaseChecklist.rollback.decisionGate");
+  if (!Array.isArray(rollback.path) || rollback.path.length === 0) {
+    throw new Error("releaseChecklist.rollback.path must be a non-empty string array");
+  }
+  for (const [index, step] of rollback.path.entries()) {
+    ensureNonEmptyString(step, `releaseChecklist.rollback.path[${index}]`);
+  }
+
+  for (const requiredGate of ["rollback.pointer-rehearsal", "signature.trust-store-validation"]) {
+    if (!gateIds.has(requiredGate)) {
+      throw new Error(`releaseChecklist missing required gate '${requiredGate}'`);
+    }
+  }
+
+  return {
+    gateCount: gateIds.size,
+  };
+}
+
+async function validateOperationalConfigs() {
+  const browserMatrix = validateBrowserMatrixConfig(JSON.parse(await readFile(browserMatrixPath, "utf8")));
+  const releaseChecklist = validateReleaseChecklistConfig(
+    JSON.parse(await readFile(releaseChecklistPath, "utf8")),
+  );
+  const signaturePolicy = validateSignaturePolicyConfig(
+    JSON.parse(await readFile(signaturePolicyPath, "utf8")),
+  );
+
+  return {
+    browserMatrix,
+    releaseChecklist,
+    signaturePolicy,
+  };
+}
+
 async function build() {
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
@@ -257,6 +458,7 @@ async function build() {
 
   const channelValidation = await validateChannelPointers();
   const budgetValidation = await validateBudgets();
+  const configValidation = await validateOperationalConfigs();
 
   console.log(
     `dist built: ${channelValidation.channelCount} channel pointer(s), ` +
@@ -266,6 +468,12 @@ async function build() {
   console.log(
     `guardrails: ${budgetValidation.fileLimitCount} file budget(s), ` +
       `${budgetValidation.groupLimitCount} group budget(s)`,
+  );
+  console.log(
+    `release-hardening: browserMatrix(${configValidation.browserMatrix.browserCount} browsers, ` +
+      `${configValidation.browserMatrix.gateCount} gates), ` +
+      `releaseChecklist(${configValidation.releaseChecklist.gateCount} gates), ` +
+      `signaturePolicy(${configValidation.signaturePolicy.trustedKeyCount} trusted keys)`,
   );
 }
 
