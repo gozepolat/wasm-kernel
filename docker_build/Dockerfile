@@ -5,6 +5,7 @@ WORKDIR /workspace
 
 COPY package.json ./
 COPY src ./src
+COPY config ./config
 COPY tests ./tests
 COPY tools ./tools
 

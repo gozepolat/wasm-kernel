@@ -34,6 +34,11 @@ const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
 const DEFAULT_CHANNEL = "stable";
 const DEFAULT_APP_ID = "demo.ping-logger";
 const SHA256_PREFIX = "sha256:";
+const PACKAGE_URL_PROTOCOLS = Object.freeze(["http:", "https:"]);
+const IMMUTABLE_ARTIFACT_FILENAME_BY_KIND = Object.freeze({
+  manifest: "manifest.json",
+  module: "module.wasm",
+});
 const RUNTIME_MODE_BASELINE = "baseline";
 const RUNTIME_MODE_PERFORMANCE = "performance";
 const SIGNATURE_POLICY_ALLOW_UNSIGNED = "allow-unsigned";
@@ -356,6 +361,41 @@ function ensureSha256Digest(value, fieldName, code = "E_PACKAGE_POINTER") {
 
 function ensureUrlString(value, fieldName, code = "E_PACKAGE_POINTER") {
   return ensureNonEmptyString(value, fieldName, code);
+}
+
+function assertAllowedUrlProtocol(urlValue, fieldName, allowedProtocols, code = "E_PACKAGE_POINTER") {
+  if (!(urlValue instanceof URL)) {
+    throw new KernelError(code, `${fieldName} must be a URL`);
+  }
+  if (!allowedProtocols.includes(urlValue.protocol)) {
+    throw new KernelError(code, `${fieldName} protocol must be one of ${allowedProtocols.join(", ")}`, {
+      protocol: urlValue.protocol,
+    });
+  }
+}
+
+function assertImmutableArtifactUrl(urlValue, { digest, kind, fieldName, code = "E_PACKAGE_POINTER" }) {
+  if (!(urlValue instanceof URL)) {
+    throw new KernelError(code, `${fieldName} must be a URL`);
+  }
+  if (!Object.prototype.hasOwnProperty.call(IMMUTABLE_ARTIFACT_FILENAME_BY_KIND, kind)) {
+    throw new KernelError(code, `${fieldName} has unknown artifact kind '${kind}'`);
+  }
+  if (urlValue.search || urlValue.hash) {
+    throw new KernelError(code, `${fieldName} must not include query or hash for immutable artifacts`);
+  }
+
+  const expectedSuffix = `/sha256/${digest.toLowerCase()}/${IMMUTABLE_ARTIFACT_FILENAME_BY_KIND[kind]}`;
+  const normalizedPath = urlValue.pathname.toLowerCase();
+  if (!normalizedPath.endsWith(expectedSuffix)) {
+    throw new KernelError(
+      code,
+      `${fieldName} must target immutable digest path ending with '${expectedSuffix}'`,
+      {
+        pathname: urlValue.pathname,
+      },
+    );
+  }
 }
 
 function ensureChannelName(value, fieldName, code = "E_PACKAGE_POINTER") {
@@ -1353,8 +1393,13 @@ export class KernelRuntime {
   resolveRuntimeUrl(rawUrl, fieldName = "url", code = "E_PACKAGE_POINTER") {
     const value = ensureUrlString(rawUrl, fieldName, code);
     try {
-      return new URL(value, this.runtimeUrl).toString();
+      const url = new URL(value, this.runtimeUrl);
+      assertAllowedUrlProtocol(url, fieldName, PACKAGE_URL_PROTOCOLS, code);
+      return url.toString();
     } catch (error) {
+      if (error instanceof KernelError) {
+        throw error;
+      }
       throw new KernelError(code, `${fieldName} is not a valid URL`, normalizeKernelError(error));
     }
   }
@@ -1524,9 +1569,33 @@ export class KernelRuntime {
     let manifestUrl;
     let moduleUrl;
     try {
-      manifestUrl = new URL(manifestUrlRaw, pointerUrl).toString();
-      moduleUrl = new URL(moduleUrlRaw, pointerUrl).toString();
+      const manifestUrlValue = new URL(manifestUrlRaw, pointerUrl);
+      const moduleUrlValue = new URL(moduleUrlRaw, pointerUrl);
+      assertAllowedUrlProtocol(
+        manifestUrlValue,
+        "pointer app manifest url",
+        PACKAGE_URL_PROTOCOLS,
+        "E_PACKAGE_POINTER",
+      );
+      assertAllowedUrlProtocol(moduleUrlValue, "pointer app module url", PACKAGE_URL_PROTOCOLS, "E_PACKAGE_POINTER");
+      assertImmutableArtifactUrl(manifestUrlValue, {
+        digest: manifestDigest,
+        kind: "manifest",
+        fieldName: "pointer app manifest url",
+        code: "E_PACKAGE_POINTER",
+      });
+      assertImmutableArtifactUrl(moduleUrlValue, {
+        digest: moduleDigest,
+        kind: "module",
+        fieldName: "pointer app module url",
+        code: "E_PACKAGE_POINTER",
+      });
+      manifestUrl = manifestUrlValue.toString();
+      moduleUrl = moduleUrlValue.toString();
     } catch (error) {
+      if (error instanceof KernelError) {
+        throw error;
+      }
       throw new KernelError("E_PACKAGE_POINTER", "Pointer artifact URL is invalid", normalizeKernelError(error));
     }
 

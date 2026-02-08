@@ -396,3 +396,112 @@ test("phase3: invalid channel pointers fail deterministically", async () => {
   assert.equal(resolved.ok, false);
   assert.equal(resolved.error.code, "E_PACKAGE_POINTER");
 });
+
+test("phase3: pointer artifact URLs enforce immutable digest-addressed http(s) paths", async () => {
+  const baseFetch = createLocalFetch(import.meta.url);
+  const pointerBase = {
+    schema: "web-kernel.channel.v1",
+    channel: "stable",
+    apps: {
+      "demo.ping-logger": {
+        manifest: {
+          digest: "sha256:88a44e70e3985161b5c58f40a5f948c25a817fcbb4cf3eca4fb8a0c1fbb9c53f",
+          url: "../apps/sha256/88a44e70e3985161b5c58f40a5f948c25a817fcbb4cf3eca4fb8a0c1fbb9c53f/manifest.json",
+        },
+        module: {
+          digest: "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+          url: "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm",
+        },
+      },
+    },
+  };
+
+  const invalidArtifactUrlFetch = async (input, init) => {
+    const rawUrl = typeof input === "string" ? input : input.url;
+    const url = new URL(rawUrl, TEST_RUNTIME_URL);
+    if (url.pathname === "/channels/bad-artifact-url.json") {
+      return responseFromJson({
+        ...pointerBase,
+        apps: {
+          ...pointerBase.apps,
+          "demo.ping-logger": {
+            ...pointerBase.apps["demo.ping-logger"],
+            manifest: {
+              ...pointerBase.apps["demo.ping-logger"].manifest,
+              url: "ftp://cdn.test/apps/sha256/88a44e70e3985161b5c58f40a5f948c25a817fcbb4cf3eca4fb8a0c1fbb9c53f/manifest.json",
+            },
+          },
+        },
+      });
+    }
+    if (url.pathname === "/channels/mutable-artifact-url.json") {
+      return responseFromJson({
+        ...pointerBase,
+        apps: {
+          ...pointerBase.apps,
+          "demo.ping-logger": {
+            ...pointerBase.apps["demo.ping-logger"],
+            module: {
+              ...pointerBase.apps["demo.ping-logger"].module,
+              url: "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm?v=1",
+            },
+          },
+        },
+      });
+    }
+    if (url.pathname === "/channels/mismatch-digest-path.json") {
+      return responseFromJson({
+        ...pointerBase,
+        apps: {
+          ...pointerBase.apps,
+          "demo.ping-logger": {
+            ...pointerBase.apps["demo.ping-logger"],
+            module: {
+              ...pointerBase.apps["demo.ping-logger"].module,
+              url: "../apps/sha256/0000000000000000000000000000000000000000000000000000000000000000/module.wasm",
+            },
+          },
+        },
+      });
+    }
+    return baseFetch(input, init);
+  };
+
+  const { runtime, outbound } = await createBootedRuntime({
+    fetchImpl: invalidArtifactUrlFetch,
+    storageNamespace: nextNamespace("p3-artifact-url-guard"),
+  });
+
+  const invalidProtocol = await invoke(runtime, outbound, {
+    method: "kernel.package.resolve",
+    payload: {
+      channel: "stable",
+      appId: "demo.ping-logger",
+      pointerUrl: "https://kernel.test/channels/bad-artifact-url.json",
+    },
+  });
+  assert.equal(invalidProtocol.ok, false);
+  assert.equal(invalidProtocol.error.code, "E_PACKAGE_POINTER");
+
+  const mutableArtifact = await invoke(runtime, outbound, {
+    method: "kernel.package.resolve",
+    payload: {
+      channel: "stable",
+      appId: "demo.ping-logger",
+      pointerUrl: "https://kernel.test/channels/mutable-artifact-url.json",
+    },
+  });
+  assert.equal(mutableArtifact.ok, false);
+  assert.equal(mutableArtifact.error.code, "E_PACKAGE_POINTER");
+
+  const mismatchedDigestPath = await invoke(runtime, outbound, {
+    method: "kernel.package.resolve",
+    payload: {
+      channel: "stable",
+      appId: "demo.ping-logger",
+      pointerUrl: "https://kernel.test/channels/mismatch-digest-path.json",
+    },
+  });
+  assert.equal(mismatchedDigestPath.ok, false);
+  assert.equal(mismatchedDigestPath.error.code, "E_PACKAGE_POINTER");
+});

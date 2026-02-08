@@ -28,6 +28,25 @@ Serve with COOP/COEP headers (performance-mode checks):
 ./run.sh serve-performance
 ```
 
+## Phase 6 guardrails
+
+Baseline guardrails are now enforced in the default build/test loop:
+
+- Build-time channel integrity checks in `tools/build.mjs`:
+  - Every channel pointer in `dist/channels/*.json` must follow `web-kernel.channel.v1`.
+  - Every manifest/module entry must resolve to immutable digest paths under `dist/apps/sha256/<digest>/...`.
+  - Artifact bytes are re-hashed during build and must match pointer digests.
+- Versioned bundle budgets are enforced from `config/budgets.json`.
+  - File-level limits and grouped critical-path budgets fail the build on regression.
+- Runtime package URL hardening in `src/worker/runtime.js`:
+  - Package pointer and artifact URLs must resolve to `http`/`https`.
+  - Immutable artifact URLs must not carry query/hash and must match declared digest paths.
+- Phase 6 test coverage in `tests/phase6.guardrails.test.mjs` verifies:
+  - Baseline-default runtime behavior and performance-mode fallback.
+  - Default unsigned install policy in baseline mode.
+  - Stable channel digest-addressed URL invariants.
+  - Versioned budget configuration presence for critical assets.
+
 ## Phase debugger UI
 
 The shell now includes a `Phase Debugger` panel with:
