@@ -1,0 +1,34 @@
+{
+  "schema": "web-kernel.budgets.v1",
+  "version": "2026-02-08",
+  "limits": {
+    "dist/index.html": 20000,
+    "dist/service-worker.js": 8192,
+    "dist/shell/loader.js": 122880,
+    "dist/shell/windowing.js": 20480,
+    "dist/shared/ipc.js": 6144,
+    "dist/shared/shared-memory-ipc.js": 12288,
+    "dist/worker/kernel.worker.js": 4096,
+    "dist/worker/runtime.js": 131072,
+    "dist/worker/storage.js": 73728,
+    "dist/channels/stable.json": 4096
+  },
+  "groups": {
+    "worker-critical-path": {
+      "files": [
+        "dist/worker/kernel.worker.js",
+        "dist/worker/runtime.js",
+        "dist/worker/storage.js"
+      ],
+      "maxBytes": 204800
+    },
+    "shell-critical-path": {
+      "files": [
+        "dist/index.html",
+        "dist/shell/loader.js",
+        "dist/shell/windowing.js"
+      ],
+      "maxBytes": 163840
+    }
+  }
+}
