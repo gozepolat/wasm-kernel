@@ -90,7 +90,7 @@ Phase probe coverage:
 - Phase 2: storage mounts, persistence status, `/tmp` behavior, `/pkg` immutability, export/import path
 - Phase 3: channel resolution, digest install/index, spawn source restriction, service worker path
 - Phase 4: net handles/policies, HTTP/WS policy enforcement, live HTTP path, net observability
-- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, terminal app factory (`app.create`/`app.publish`/`run`), terminal editor flow (`nano`/save/close), and window model transitions
+- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, terminal app factory (`app.create`/`app.publish`/`app.compile`/`run`), terminal editor flow (`nano`/save/close), and window model transitions
 
 ## Userland terminal CLI
 
@@ -98,13 +98,17 @@ The shell now includes a `Userland Terminal` panel backed by the `user.terminal`
 
 - Terminal app manifest: `src/apps/terminal.manifest.json`
 - Editor app manifest: `src/apps/editor.manifest.json`
+- Compiler app manifest: `src/apps/compiler.manifest.json`
 - Required capabilities: `log`, `ipc`, `proc`
 - CLI requests execute from the terminal app principal (not ambient shell authority)
-- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`), userland app authoring (`app.create`, `app.publish`), and terminal editor controls (`nano`, `editor.save`, `editor.close`, `editor.status`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
+- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`), stdio routing controls (`stdio.attach`, `stdin`, `stdio.detach`, `stdio.list`), userland app authoring (`app.create`, `app.publish`, `app.compile`), and terminal editor controls (`nano`, `editor.save`, `editor.close`, `editor.status`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
 - Linux-style permission guardrails are enforced for terminal fs operations (owner/group/mode checks with `EACCES`/`EPERM` semantics).
-- `app.create <appId> [channel]` scaffolds `/home/user_id/apps/<appId>/` and publishes the app through `kernel.package.publish`.
+- `app.create <appId> [channel]` scaffolds `/home/user_id/apps/<appId>/` (`manifest.json`, `module.wasm`, `main.wks`, `main.ts`, `README.md`) and publishes the app through `kernel.package.publish`.
 - `app.publish <appId> [channel]` republishes edited scaffold files (`manifest.json`, `module.wasm`) into digest-addressed `/pkg` artifacts.
-- `run <appId> [channel]` now falls back to locally installed package refs if pointer fetch/resolve fails (useful for local/offline user apps).
+- `app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]` installs/spawns `user.compiler`, compiles either Web Kernel Script (`.wks`) or AssemblyScript (`.ts`) into a valid Wasm module, writes compiled workspace artifacts, and publishes the resulting package.
+- AssemblyScript path is loaded on-demand from jsdelivr import-map entries in `index.html`; baseline runtime remains functional without using `app.compile --lang assemblyscript`.
+- `run <appId> [channel]` falls back to locally installed package refs if pointer fetch/resolve fails (useful for local/offline user apps), executes the spawned app's exported `_start`/`main` entrypoint (when present), auto-attaches stdio pipes (`stdin`/`stdout`/`stderr`), and streams output incrementally in terminal output (`stdout | ...`, `stderr | ...`) with spawn-time capture kept as fallback.
+- `stdin <instanceId> <text>` writes terminal input into an attached app stdin pipe (newline is appended by default).
 - `nano <path> [channel]` installs/spawns `user.editor`, opens an editor buffer, and allows save/close with keyboard shortcuts (`Ctrl/Cmd+S`, `Ctrl/Cmd+Q`, `Ctrl/Cmd+X`).
 - The editor provides simple syntax-highlighted preview (`json`, `javascript`, `markdown`, fallback text) and saves files through capability-gated kernel fs APIs.
 
@@ -112,9 +116,43 @@ Example flow:
 
 ```bash
 app.create user.hello user
-nano /home/user_id/apps/user.hello/manifest.json
-editor.save
+nano /home/user_id/apps/user.hello/main.ts
+app.compile --lang assemblyscript /home/user_id/apps/user.hello/main.ts user.hello-compiled user
+run user.hello-compiled user
+```
+
+Sample AssemblyScript file (`/home/user_id/apps/user.hello/main.ts`):
+
+```ts
+// kernel.name: Hello AssemblyScript
+// kernel.version: 0.1.0
+// kernel.description: Sample AssemblyScript app compiled in userland.
+// kernel.capabilities: log, ipc
+
+export function main(value: i32 = 7): i32 {
+  trace("hello from AssemblyScript");
+  if (value > 10) {
+    return value * 2;
+  }
+  return value + 1;
+}
+```
+
+Note: `log()` is not a built-in AssemblyScript function. Use `trace(...)` for stdout-style output.
+
+Compile + run:
+
+```bash
+app.compile --lang assemblyscript /home/user_id/apps/user.hello/main.ts user.hello user
 run user.hello user
+```
+
+`run` now streams stdio pipe output in terminal and preserves captured streams in the spawn payload, for example:
+
+```text
+# app-7 execution: ok (entrypoint=main)
+# stdout:
+stdout | hello from AssemblyScript
 ```
 
 ## State diagrams
@@ -185,6 +223,8 @@ stateDiagram-v2
 - Shell window/session model persists layout in `/data/shell/layout.v1.json`.
 - Userland terminal package (`user.terminal`) provides a command line bridge for runtime/package/fs operations.
 - Userland editor package (`user.editor`) is spawned from terminal `nano` for local text editing with simple syntax highlighting.
+- Userland compiler package (`user.compiler`) is spawned from terminal `app.compile` for script-to-Wasm compilation and local package publication.
+- Optional AssemblyScript compilation support is enabled through browser import-map entries and on-demand `assemblyscript/asc` loading.
 - Local userland app publishing is available through `kernel.package.publish` (capability-gated by `proc:spawn`).
 - Signature metadata fields supported in pointers/manifests: `sig`, `keyId`, `alg`.
 - Performance mode requires cross-origin isolation; fallback transport remains `postMessage`.

@@ -52,6 +52,16 @@
         "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
         "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
       }
+    },
+    "user.compiler": {
+      "manifest": {
+        "digest": "sha256:808e00c6346e3d03c3c5b83746bb631cb55b5df32ff0d9c637b7a0d26085b3fa",
+        "url": "../apps/sha256/808e00c6346e3d03c3c5b83746bb631cb55b5df32ff0d9c637b7a0d26085b3fa/manifest.json"
+      },
+      "module": {
+        "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+        "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
+      }
     }
   }
 }

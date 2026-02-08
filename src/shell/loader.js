@@ -107,6 +107,7 @@ const DEFAULT_PING_APP_ID = "demo.ping-logger";
 const DEFAULT_NET_DEBUG_APP_ID = "demo.net-debug";
 const DEFAULT_TERMINAL_APP_ID = "user.terminal";
 const DEFAULT_EDITOR_APP_ID = "user.editor";
+const DEFAULT_COMPILER_APP_ID = "user.compiler";
 const TERMINAL_INITIAL_CWD = "/home/user_id";
 const TERMINAL_HOME_PATH = "/home/user_id";
 const TERMINAL_HOME_KERNEL_PATH = "/data/home/user_id";
@@ -118,6 +119,49 @@ const TERMINAL_GROUP = "users";
 const TERMINAL_APP_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const TERMINAL_CHANNEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TERMINAL_APP_TEMPLATE_WASM_BASE64 = "AGFzbQEAAAA=";
+const TERMINAL_COMPILER_ALLOWED_CAPABILITIES = Object.freeze(["log", "ipc", "proc"]);
+const ASSEMBLYSCRIPT_CDN_VERSION = "0.28.9";
+const BINARYEN_CDN_VERSION = "123.0.0-nightly.20250530";
+const LONG_CDN_VERSION = "5.2.4";
+const ASSEMBLYSCRIPT_IMPORT_MAP = Object.freeze({
+  imports: {
+    assemblyscript: `https://cdn.jsdelivr.net/npm/assemblyscript@${ASSEMBLYSCRIPT_CDN_VERSION}/dist/assemblyscript.js`,
+    "assemblyscript/asc": `https://cdn.jsdelivr.net/npm/assemblyscript@${ASSEMBLYSCRIPT_CDN_VERSION}/dist/asc.js`,
+    binaryen: `https://cdn.jsdelivr.net/npm/binaryen@${BINARYEN_CDN_VERSION}/index.js`,
+    long: `https://cdn.jsdelivr.net/npm/long@${LONG_CDN_VERSION}/index.js`,
+  },
+});
+const TERMINAL_COMPILER_SCRIPT_TEMPLATE = Object.freeze([
+  "# user.compiler script v1",
+  'name "Compiled User App"',
+  "version 0.1.0",
+  'description "Compiled from script via user.compiler"',
+  "cap log",
+  "cap ipc",
+  "return 7",
+]);
+const TERMINAL_COMPILER_ASSEMBLYSCRIPT_TEMPLATE = Object.freeze([
+  "// kernel.name: Compiled AssemblyScript App",
+  "// kernel.version: 0.1.0",
+  "// kernel.description: Compiled from AssemblyScript source.",
+  "// kernel.capabilities: log, ipc",
+  "",
+  "export function main(value: i32 = 7): i32 {",
+  "  if (value > 10) {",
+  "    return value * 2;",
+  "  }",
+  "  return value + 1;",
+  "}",
+]);
+const TERMINAL_COMPILER_LANGUAGE_ALIASES = Object.freeze({
+  as: "assemblyscript",
+  asc: "assemblyscript",
+  assemblyscript: "assemblyscript",
+  wks: "wks",
+  "web-kernel-script": "wks",
+  auto: "auto",
+});
+const TERMINAL_COMPILER_ASSEMBLYSCRIPT_EXTENSIONS = Object.freeze([".ts", ".mts", ".cts"]);
 const PERM_READ = 4;
 const PERM_WRITE = 2;
 const PERM_EXECUTE = 1;
@@ -138,6 +182,8 @@ const TERMINAL_HISTORY_LIMIT = 120;
 const TERMINAL_EDITOR_SAVE_SHORTCUTS = Object.freeze(["s", "S"]);
 const TERMINAL_EDITOR_SAVE_AND_CLOSE_SHORTCUTS = Object.freeze(["q", "Q"]);
 const TERMINAL_EDITOR_DISCARD_SHORTCUTS = Object.freeze(["x", "X"]);
+const TERMINAL_STDIO_POLL_INTERVAL_MS = 120;
+const TERMINAL_STDIO_READ_LIMIT = 32;
 const TERMINAL_EDITOR_JS_KEYWORD_PATTERN =
   /\b(?:async|await|break|case|catch|class|const|continue|default|else|export|extends|false|finally|for|function|if|import|let|new|null|return|static|super|switch|this|throw|true|try|typeof|var|while)\b/g;
 const TERMINAL_EDITOR_JSON_LITERAL_PATTERN = /\b(?:true|false|null)\b/g;
@@ -150,8 +196,13 @@ const TERMINAL_HELP_LINES = Object.freeze([
   "id",
   "ps",
   "run <appId> [channel]",
+  "stdio.attach <instanceId>",
+  "stdin <instanceId> <text>",
+  "stdio.detach <instanceId>",
+  "stdio.list",
   "app.create <appId> [channel]",
   "app.publish <appId> [channel]",
+  "app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]",
   "kill <instanceId>",
   "ls [-laht] [path]",
   "stat <path>",
@@ -211,6 +262,7 @@ const state = {
     group: TERMINAL_GROUP,
     permissions: createInitialTerminalPermissions(),
     ownedInstances: new Set(),
+    stdioSessions: new Map(),
     editor: createInitialTerminalEditorState(),
     busy: false,
     history: [],
@@ -223,6 +275,8 @@ const state = {
     }),
   }),
 };
+
+let assemblyScriptCompilerPromise = null;
 
 function appendLog(source, message, level = "info") {
   const timestamp = new Date().toISOString();
@@ -327,6 +381,371 @@ function appendTerminalOutput(line) {
   }
   terminalOutputNode.textContent += `${text}\n`;
   terminalOutputNode.scrollTop = terminalOutputNode.scrollHeight;
+}
+
+function appendTerminalSpawnExecution(spawnResult) {
+  if (!spawnResult || typeof spawnResult !== "object") {
+    return;
+  }
+  const execution = spawnResult.execution;
+  if (!execution || typeof execution !== "object") {
+    return;
+  }
+
+  const instanceId = typeof spawnResult.instanceId === "string" ? spawnResult.instanceId : "app";
+  const status = typeof execution.status === "string" && execution.status.length > 0 ? execution.status : "unknown";
+  const entrypoint =
+    typeof execution.entrypoint === "string" && execution.entrypoint.length > 0 ? execution.entrypoint : "none";
+  appendTerminalOutput(`# ${instanceId} execution: ${status} (entrypoint=${entrypoint})`);
+
+  if (execution.returnValue !== undefined && execution.returnValue !== null) {
+    appendTerminalOutput(`# return: ${String(execution.returnValue)}`);
+  }
+
+  const stdout = typeof execution.stdout === "string" ? execution.stdout : "";
+  if (stdout.length > 0) {
+    appendTerminalOutput("# stdout:");
+    for (const line of stdout.replace(/\r\n/g, "\n").split("\n")) {
+      if (line.length === 0) {
+        continue;
+      }
+      appendTerminalOutput(`stdout | ${line}`);
+    }
+  }
+
+  const stderr = typeof execution.stderr === "string" ? execution.stderr : "";
+  if (stderr.length > 0) {
+    appendTerminalOutput("# stderr:");
+    for (const line of stderr.replace(/\r\n/g, "\n").split("\n")) {
+      if (line.length === 0) {
+        continue;
+      }
+      appendTerminalOutput(`stderr | ${line}`);
+    }
+  }
+
+  if (execution.error && typeof execution.error === "object" && typeof execution.error.message === "string") {
+    appendTerminalOutput(`# execution error: ${execution.error.message}`);
+    return;
+  }
+
+  if (typeof execution.warning === "string" && execution.warning.length > 0) {
+    appendTerminalOutput(`# execution warning: ${execution.warning}`);
+  }
+}
+
+function canManageTerminalInstance(instanceId) {
+  if (typeof instanceId !== "string" || instanceId.length === 0) {
+    return false;
+  }
+  return instanceId === state.terminal.instanceId || state.terminal.ownedInstances.has(instanceId);
+}
+
+function describeTerminalStdioSession(session) {
+  return {
+    instanceId: session.instanceId,
+    stdinPipeId: session.pipes.stdin,
+    stdoutPipeId: session.pipes.stdout,
+    stderrPipeId: session.pipes.stderr,
+    attachedAt: session.attachedAt,
+    queue: {
+      stdoutRemainder: session.stdoutRemainder.length,
+      stderrRemainder: session.stderrRemainder.length,
+    },
+  };
+}
+
+function appendTerminalStdioChunk(session, stream, chunkText) {
+  const text = typeof chunkText === "string" ? chunkText : String(chunkText ?? "");
+  if (text.length === 0) {
+    return;
+  }
+
+  const normalized = text.replace(/\r\n/g, "\n");
+  const remainderKey = stream === "stderr" ? "stderrRemainder" : "stdoutRemainder";
+  const prefix = stream === "stderr" ? "stderr" : "stdout";
+  const combined = `${session[remainderKey]}${normalized}`;
+  const lines = combined.split("\n");
+  session[remainderKey] = lines.pop() ?? "";
+
+  for (const line of lines) {
+    if (line.length === 0) {
+      continue;
+    }
+    appendTerminalOutput(`${prefix} | ${line}`);
+  }
+}
+
+function flushTerminalStdioRemainder(session, stream) {
+  const remainderKey = stream === "stderr" ? "stderrRemainder" : "stdoutRemainder";
+  const prefix = stream === "stderr" ? "stderr" : "stdout";
+  const remainder = session[remainderKey];
+  if (typeof remainder === "string" && remainder.length > 0) {
+    appendTerminalOutput(`${prefix} | ${remainder}`);
+    session[remainderKey] = "";
+  }
+}
+
+function resetTerminalStdioSessions({ flushRemainders = false } = {}) {
+  for (const session of state.terminal.stdioSessions.values()) {
+    if (session.pollTimer) {
+      clearTimeout(session.pollTimer);
+    }
+    session.pollTimer = null;
+    session.pumping = false;
+    if (flushRemainders) {
+      flushTerminalStdioRemainder(session, "stdout");
+      flushTerminalStdioRemainder(session, "stderr");
+    }
+  }
+  state.terminal.stdioSessions = new Map();
+}
+
+function scheduleTerminalStdioPump(instanceId, delayMs = TERMINAL_STDIO_POLL_INTERVAL_MS) {
+  const session = state.terminal.stdioSessions.get(instanceId);
+  if (!session) {
+    return;
+  }
+  if (session.pollTimer) {
+    clearTimeout(session.pollTimer);
+  }
+  session.pollTimer = setTimeout(() => {
+    session.pollTimer = null;
+    void pumpTerminalStdioSession(instanceId);
+  }, delayMs);
+}
+
+async function closeTerminalStdioSession(instanceId, { quiet = false } = {}) {
+  const session = state.terminal.stdioSessions.get(instanceId);
+  if (!session) {
+    return {
+      closed: false,
+      reason: "not-attached",
+      instanceId,
+    };
+  }
+
+  state.terminal.stdioSessions.delete(instanceId);
+  if (session.pollTimer) {
+    clearTimeout(session.pollTimer);
+  }
+  session.pollTimer = null;
+  session.pumping = false;
+  flushTerminalStdioRemainder(session, "stdout");
+  flushTerminalStdioRemainder(session, "stderr");
+
+  const closeResults = [];
+  const fromPrincipal =
+    typeof state.terminal.instanceId === "string" && state.terminal.instanceId.length > 0 ? state.terminal.instanceId : null;
+  if (fromPrincipal) {
+    for (const pipeId of [session.pipes.stdin, session.pipes.stdout, session.pipes.stderr]) {
+      if (!pipeId) {
+        continue;
+      }
+      try {
+        const closed = await sendRequest(
+          "kernel.stdio.pipe.close",
+          {
+            pipeId,
+          },
+          [],
+          8000,
+          {
+            fromPrincipal,
+          },
+        );
+        closeResults.push(closed?.pipe?.pipeId ?? pipeId);
+      } catch (_error) {
+        // Runtime-side cleanup (kernel.stop / owner-stop) can already close pipes.
+      }
+    }
+  }
+
+  if (!quiet) {
+    appendTerminalOutput(`# stdio detached: ${instanceId}`);
+  }
+
+  return {
+    closed: true,
+    instanceId,
+    closedPipeIds: closeResults,
+  };
+}
+
+async function pumpTerminalStdioSession(instanceId) {
+  const session = state.terminal.stdioSessions.get(instanceId);
+  if (!session || session.pumping) {
+    return;
+  }
+
+  session.pumping = true;
+  let shouldContinue = true;
+  let totalChunks = 0;
+  let instanceStatus = "running";
+
+  try {
+    for (const stream of ["stdout", "stderr"]) {
+      const pipeId = session.pipes[stream];
+      if (!pipeId) {
+        continue;
+      }
+
+      const readResult = await sendTerminalRequest("kernel.stdio.pipe.read", {
+        pipeId,
+        limit: TERMINAL_STDIO_READ_LIMIT,
+      });
+      instanceStatus = typeof readResult.instanceStatus === "string" ? readResult.instanceStatus : instanceStatus;
+      const chunks = Array.isArray(readResult.chunks) ? readResult.chunks : [];
+      totalChunks += chunks.length;
+      for (const chunk of chunks) {
+        appendTerminalStdioChunk(session, stream, chunk?.data ?? "");
+      }
+    }
+  } catch (error) {
+    const code = getKernelErrorCode(error);
+    if (code === "E_STDIO" || code === "E_NO_INSTANCE" || code === "E_STATE" || code === "E_AUTH") {
+      shouldContinue = false;
+      await closeTerminalStdioSession(instanceId, {
+        quiet: true,
+      });
+    } else {
+      appendLog("terminal", `stdio pump failed for ${instanceId}: ${error.message}`, "warn");
+      shouldContinue = false;
+    }
+  } finally {
+    const latest = state.terminal.stdioSessions.get(instanceId);
+    if (latest) {
+      latest.pumping = false;
+    }
+  }
+
+  if (!shouldContinue) {
+    return;
+  }
+  if (!state.terminal.stdioSessions.has(instanceId)) {
+    return;
+  }
+  if (instanceStatus !== "running" && totalChunks === 0) {
+    await closeTerminalStdioSession(instanceId, {
+      quiet: true,
+    });
+    return;
+  }
+  scheduleTerminalStdioPump(instanceId);
+}
+
+async function attachTerminalStdioSession(instanceId, { announce = true } = {}) {
+  if (!canManageTerminalInstance(instanceId)) {
+    throw new Error(`EPERM: operation not permitted: stdio.attach ${instanceId}`);
+  }
+
+  const existing = state.terminal.stdioSessions.get(instanceId);
+  if (existing) {
+    if (announce) {
+      appendTerminalOutput(`# stdio already attached: ${instanceId}`);
+    }
+    return {
+      attached: true,
+      reused: true,
+      session: describeTerminalStdioSession(existing),
+    };
+  }
+
+  const openedPipeIds = [];
+  try {
+    const stdinOpen = await sendTerminalRequest("kernel.stdio.pipe.open", {
+      instanceId,
+      stream: "stdin",
+    });
+    openedPipeIds.push(stdinOpen?.pipe?.pipeId ?? null);
+
+    const stdoutOpen = await sendTerminalRequest("kernel.stdio.pipe.open", {
+      instanceId,
+      stream: "stdout",
+    });
+    openedPipeIds.push(stdoutOpen?.pipe?.pipeId ?? null);
+
+    const stderrOpen = await sendTerminalRequest("kernel.stdio.pipe.open", {
+      instanceId,
+      stream: "stderr",
+    });
+    openedPipeIds.push(stderrOpen?.pipe?.pipeId ?? null);
+
+    const session = {
+      instanceId,
+      pipes: {
+        stdin: stdinOpen?.pipe?.pipeId ?? null,
+        stdout: stdoutOpen?.pipe?.pipeId ?? null,
+        stderr: stderrOpen?.pipe?.pipeId ?? null,
+      },
+      stdoutRemainder: "",
+      stderrRemainder: "",
+      pumping: false,
+      pollTimer: null,
+      attachedAt: new Date().toISOString(),
+    };
+    state.terminal.stdioSessions.set(instanceId, session);
+    scheduleTerminalStdioPump(instanceId, 0);
+
+    if (announce) {
+      appendTerminalOutput(`# stdio attached: ${instanceId} (stdin/stdout/stderr)`);
+    }
+    return {
+      attached: true,
+      reused: false,
+      session: describeTerminalStdioSession(session),
+    };
+  } catch (error) {
+    const fromPrincipal = state.terminal.instanceId;
+    if (typeof fromPrincipal === "string" && fromPrincipal.length > 0) {
+      for (const pipeId of openedPipeIds) {
+        if (!pipeId) {
+          continue;
+        }
+        try {
+          await sendRequest(
+            "kernel.stdio.pipe.close",
+            {
+              pipeId,
+            },
+            [],
+            8000,
+            {
+              fromPrincipal,
+            },
+          );
+        } catch (_closeError) {
+          // Best-effort cleanup for partially attached sessions.
+        }
+      }
+    }
+    throw error;
+  }
+}
+
+async function writeTerminalStdin(instanceId, data) {
+  if (!canManageTerminalInstance(instanceId)) {
+    throw new Error(`EPERM: operation not permitted: stdin ${instanceId}`);
+  }
+  const text = typeof data === "string" ? data : String(data ?? "");
+  const sessionResult = await attachTerminalStdioSession(instanceId, {
+    announce: false,
+  });
+  const session = state.terminal.stdioSessions.get(instanceId);
+  if (!session || !session.pipes.stdin) {
+    throw new Error(`stdin pipe unavailable for ${instanceId}`);
+  }
+  const writeResult = await sendTerminalRequest("kernel.stdio.pipe.write", {
+    pipeId: session.pipes.stdin,
+    encoding: "utf8",
+    data: text,
+  });
+  return {
+    instanceId,
+    wroteBytes: writeResult.wroteBytes ?? 0,
+    wroteChunks: writeResult.wroteChunks ?? 0,
+    session: sessionResult.session ?? describeTerminalStdioSession(session),
+  };
 }
 
 function createInitialTerminalEditorState() {
@@ -790,6 +1209,7 @@ function createInitialTerminalPermissions() {
 }
 
 function resetTerminalGuardrails() {
+  resetTerminalStdioSessions();
   state.terminal.cwd = TERMINAL_INITIAL_CWD;
   state.terminal.permissions = createInitialTerminalPermissions();
   state.terminal.ownedInstances = new Set();
@@ -1506,6 +1926,7 @@ function describeTerminalState() {
     status: state.terminal.status,
     cwd: state.terminal.cwd,
     busy: state.terminal.busy,
+    stdioSessionCount: state.terminal.stdioSessions.size,
   };
 }
 
@@ -1662,6 +2083,473 @@ function formatLsLine(entry, { humanReadable = false } = {}) {
   return `${mode} ${owner} ${group} ${size} ${name}`;
 }
 
+function encodeUnsignedLeb128(value, fieldName = "value") {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${fieldName} must be a non-negative integer`);
+  }
+
+  const encoded = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining = Math.floor(remaining / 128);
+    if (remaining !== 0) {
+      byte |= 0x80;
+    }
+    encoded.push(byte);
+  } while (remaining !== 0);
+
+  return encoded;
+}
+
+function encodeSignedLeb128(value, fieldName = "value") {
+  if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    throw new Error(`${fieldName} must be a signed 32-bit integer`);
+  }
+
+  const encoded = [];
+  let remaining = value | 0;
+  let hasMore = true;
+  while (hasMore) {
+    let byte = remaining & 0x7f;
+    remaining >>= 7;
+    const signBit = byte & 0x40;
+    if ((remaining === 0 && signBit === 0) || (remaining === -1 && signBit !== 0)) {
+      hasMore = false;
+    } else {
+      byte |= 0x80;
+    }
+    encoded.push(byte);
+  }
+  return encoded;
+}
+
+function encodeWasmSection(sectionId, payloadBytes) {
+  return [sectionId, ...encodeUnsignedLeb128(payloadBytes.length, `section ${sectionId} length`), ...payloadBytes];
+}
+
+function createConstantReturnWasmModule(returnValue) {
+  const typeSectionPayload = [...encodeUnsignedLeb128(1), 0x60, 0x00, 0x01, 0x7f];
+  const functionSectionPayload = [...encodeUnsignedLeb128(1), ...encodeUnsignedLeb128(0)];
+
+  const exportNameBytes = Array.from(new TextEncoder().encode("main"));
+  const exportSectionPayload = [
+    ...encodeUnsignedLeb128(1),
+    ...encodeUnsignedLeb128(exportNameBytes.length, "export name length"),
+    ...exportNameBytes,
+    0x00,
+    ...encodeUnsignedLeb128(0),
+  ];
+
+  const functionBody = [0x00, 0x41, ...encodeSignedLeb128(returnValue, "return value"), 0x0b];
+  const codeSectionPayload = [
+    ...encodeUnsignedLeb128(1),
+    ...encodeUnsignedLeb128(functionBody.length, "function body length"),
+    ...functionBody,
+  ];
+
+  // Build a minimal valid Wasm module with one exported `main` function.
+  const moduleBytes = [
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...encodeWasmSection(1, typeSectionPayload),
+    ...encodeWasmSection(3, functionSectionPayload),
+    ...encodeWasmSection(7, exportSectionPayload),
+    ...encodeWasmSection(10, codeSectionPayload),
+  ];
+  return Uint8Array.from(moduleBytes);
+}
+
+function encodeBytesToBase64(bytes) {
+  if (!(bytes instanceof Uint8Array)) {
+    throw new Error("Expected Uint8Array for base64 encoding");
+  }
+
+  if (typeof btoa === "function") {
+    const chunkSize = 0x8000;
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+  }
+
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes).toString("base64");
+  }
+
+  throw new Error("Base64 encoder is unavailable in this host");
+}
+
+function parseUserlandCompilerScript(scriptSource, { appId }) {
+  if (!TERMINAL_APP_ID_PATTERN.test(appId)) {
+    throw new Error(`appId must match ${TERMINAL_APP_ID_PATTERN.toString()}`);
+  }
+  if (typeof scriptSource !== "string") {
+    throw new Error("compiler script must be utf8 text");
+  }
+
+  let name = `Compiled User App ${appId}`;
+  let version = "0.1.0";
+  let description = "Compiled from script via user.compiler.";
+  let returnValue = 0;
+  let directiveCount = 0;
+  let sawCapabilityDirective = false;
+  let capabilitySet = new Set(["log", "ipc"]);
+  const lines = scriptSource.split(/\r?\n/u);
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const rawLine = lines[lineIndex];
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    let tokens;
+    try {
+      tokens = parseCommandTokens(trimmed);
+    } catch (error) {
+      throw new Error(`compiler script line ${lineIndex + 1}: ${error.message}`);
+    }
+    if (tokens.length === 0) {
+      continue;
+    }
+
+    directiveCount += 1;
+    const directive = tokens[0].toLowerCase();
+    const args = tokens.slice(1);
+
+    switch (directive) {
+      case "id":
+      case "app.id": {
+        if (args.length !== 1) {
+          throw new Error(`compiler script line ${lineIndex + 1}: ${directive} requires exactly one app id`);
+        }
+        const scriptAppId = args[0];
+        if (!TERMINAL_APP_ID_PATTERN.test(scriptAppId)) {
+          throw new Error(`compiler script line ${lineIndex + 1}: app id must match ${TERMINAL_APP_ID_PATTERN.toString()}`);
+        }
+        if (scriptAppId !== appId) {
+          throw new Error(
+            `compiler script line ${lineIndex + 1}: app id mismatch (expected ${appId}, got ${scriptAppId})`,
+          );
+        }
+        break;
+      }
+      case "name": {
+        if (args.length === 0) {
+          throw new Error(`compiler script line ${lineIndex + 1}: name requires a value`);
+        }
+        name = args.join(" ");
+        break;
+      }
+      case "version": {
+        if (args.length !== 1) {
+          throw new Error(`compiler script line ${lineIndex + 1}: version requires exactly one value`);
+        }
+        version = args[0];
+        break;
+      }
+      case "description": {
+        if (args.length === 0) {
+          throw new Error(`compiler script line ${lineIndex + 1}: description requires a value`);
+        }
+        description = args.join(" ");
+        break;
+      }
+      case "cap":
+      case "capability": {
+        if (args.length !== 1) {
+          throw new Error(`compiler script line ${lineIndex + 1}: ${directive} requires exactly one capability`);
+        }
+        const capability = args[0];
+        if (!TERMINAL_COMPILER_ALLOWED_CAPABILITIES.includes(capability)) {
+          throw new Error(
+            `compiler script line ${lineIndex + 1}: unsupported capability '${capability}' (allowed: ${TERMINAL_COMPILER_ALLOWED_CAPABILITIES.join(", ")})`,
+          );
+        }
+        if (!sawCapabilityDirective) {
+          capabilitySet = new Set();
+          sawCapabilityDirective = true;
+        }
+        capabilitySet.add(capability);
+        break;
+      }
+      case "return": {
+        if (args.length !== 1) {
+          throw new Error(`compiler script line ${lineIndex + 1}: return requires exactly one integer`);
+        }
+        if (!/^-?\d+$/u.test(args[0])) {
+          throw new Error(`compiler script line ${lineIndex + 1}: return must be an integer`);
+        }
+        const parsed = Number.parseInt(args[0], 10);
+        if (!Number.isInteger(parsed) || parsed < -2147483648 || parsed > 2147483647) {
+          throw new Error(`compiler script line ${lineIndex + 1}: return must fit signed 32-bit range`);
+        }
+        returnValue = parsed;
+        break;
+      }
+      default:
+        throw new Error(`compiler script line ${lineIndex + 1}: unknown directive '${directive}'`);
+    }
+  }
+
+  const requiredCapabilities = TERMINAL_COMPILER_ALLOWED_CAPABILITIES.filter((capability) =>
+    capabilitySet.has(capability),
+  );
+  if (requiredCapabilities.length === 0) {
+    throw new Error("compiler script must declare at least one capability");
+  }
+
+  return {
+    manifest: {
+      id: appId,
+      name,
+      version,
+      entry: "module.wasm",
+      requiredCapabilities,
+      description,
+    },
+    returnValue,
+    directiveCount,
+    requiredCapabilities,
+  };
+}
+
+function normalizeCompilerLanguage(rawLanguage, fieldName = "app.compile --lang") {
+  const normalized = typeof rawLanguage === "string" ? rawLanguage.trim().toLowerCase() : "";
+  const mapped = TERMINAL_COMPILER_LANGUAGE_ALIASES[normalized];
+  if (!mapped) {
+    const supported = Object.keys(TERMINAL_COMPILER_LANGUAGE_ALIASES)
+      .sort()
+      .join(", ");
+    throw new Error(`${fieldName} must be one of: ${supported}`);
+  }
+  return mapped;
+}
+
+function resolveCompilerLanguage(rawLanguage, scriptPath) {
+  const normalized = normalizeCompilerLanguage(rawLanguage ?? "auto", "app.compile --lang");
+  if (normalized !== "auto") {
+    return normalized;
+  }
+  const lowerPath = String(scriptPath ?? "").toLowerCase();
+  if (TERMINAL_COMPILER_ASSEMBLYSCRIPT_EXTENSIONS.some((suffix) => lowerPath.endsWith(suffix))) {
+    return "assemblyscript";
+  }
+  return "wks";
+}
+
+function createTerminalMemoryOutputStream() {
+  const chunks = [];
+  return {
+    write(chunk) {
+      if (typeof chunk === "string") {
+        chunks.push(chunk);
+        return;
+      }
+      if (chunk instanceof Uint8Array) {
+        chunks.push(new TextDecoder().decode(chunk));
+        return;
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        chunks.push(new TextDecoder().decode(bytes));
+        return;
+      }
+      if (chunk instanceof ArrayBuffer) {
+        chunks.push(new TextDecoder().decode(new Uint8Array(chunk)));
+      }
+    },
+    toString() {
+      return chunks.join("");
+    },
+  };
+}
+
+function coerceAssemblyScriptBinary(value) {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  if (ArrayBuffer.isView(value) && value.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function extractAssemblyScriptBinary(result, sourceFileName) {
+  if (!result || typeof result !== "object") {
+    return null;
+  }
+
+  const candidateKeys = [];
+  if (typeof sourceFileName === "string" && sourceFileName.length > 0) {
+    candidateKeys.push(sourceFileName.replace(/\.(?:[cm]?ts)$/i, ".wasm"));
+  }
+  candidateKeys.push("module.wasm", "binary", "out.wasm");
+  for (const key of candidateKeys) {
+    const nextBinary = coerceAssemblyScriptBinary(result[key]);
+    if (nextBinary && nextBinary.byteLength > 0) {
+      return nextBinary;
+    }
+  }
+
+  for (const [key, value] of Object.entries(result)) {
+    if (key !== "binary" && !key.toLowerCase().endsWith(".wasm")) {
+      continue;
+    }
+    const nextBinary = coerceAssemblyScriptBinary(value);
+    if (nextBinary && nextBinary.byteLength > 0) {
+      return nextBinary;
+    }
+  }
+
+  return null;
+}
+
+async function loadAssemblyScriptCompiler() {
+  if (!assemblyScriptCompilerPromise) {
+    assemblyScriptCompilerPromise = import("assemblyscript/asc")
+      .then((module) => module?.default ?? module)
+      .catch((error) => {
+        assemblyScriptCompilerPromise = null;
+        const compilerUrl = ASSEMBLYSCRIPT_IMPORT_MAP.imports["assemblyscript/asc"];
+        throw new Error(
+          `AssemblyScript compiler load failed: ${error.message}. Ensure import-map resolution for ${compilerUrl}.`,
+        );
+      });
+  }
+  return assemblyScriptCompilerPromise;
+}
+
+function parseAssemblyScriptManifestHints(scriptSource, { appId }) {
+  const manifest = {
+    id: appId,
+    name: `AssemblyScript App ${appId}`,
+    version: "0.1.0",
+    entry: "module.wasm",
+    requiredCapabilities: ["log", "ipc"],
+    description: "Compiled from AssemblyScript source via user.compiler.",
+  };
+  let hintCount = 0;
+  const lines = scriptSource.split(/\r?\n/u);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const match = /^\s*\/\/\s*kernel\.(name|version|description|capabilities)\s*:\s*(.+?)\s*$/u.exec(line);
+    if (!match) {
+      continue;
+    }
+
+    hintCount += 1;
+    const key = match[1];
+    const value = match[2];
+    if (key === "name") {
+      manifest.name = value;
+      continue;
+    }
+    if (key === "version") {
+      manifest.version = value;
+      continue;
+    }
+    if (key === "description") {
+      manifest.description = value;
+      continue;
+    }
+    if (key === "capabilities") {
+      const nextCapabilities = value
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0);
+      if (nextCapabilities.length === 0) {
+        throw new Error(`AssemblyScript metadata line ${index + 1}: capabilities list cannot be empty`);
+      }
+      for (const capability of nextCapabilities) {
+        if (!TERMINAL_COMPILER_ALLOWED_CAPABILITIES.includes(capability)) {
+          throw new Error(
+            `AssemblyScript metadata line ${index + 1}: unsupported capability '${capability}' (allowed: ${TERMINAL_COMPILER_ALLOWED_CAPABILITIES.join(", ")})`,
+          );
+        }
+      }
+      manifest.requiredCapabilities = TERMINAL_COMPILER_ALLOWED_CAPABILITIES.filter((capability) =>
+        nextCapabilities.includes(capability),
+      );
+    }
+  }
+
+  return {
+    manifest,
+    hintCount,
+  };
+}
+
+async function compileAssemblyScriptSource(scriptSource, { appId, scriptPath }) {
+  if (typeof scriptSource !== "string") {
+    throw new Error("AssemblyScript source must be utf8 text");
+  }
+
+  const { manifest, hintCount } = parseAssemblyScriptManifestHints(scriptSource, {
+    appId,
+  });
+  const sourceName = typeof scriptPath === "string" && scriptPath.length > 0 ? getTerminalBasename(scriptPath) : "main.ts";
+  const sourceFileName = sourceName.endsWith(".ts") ? sourceName : `${sourceName}.ts`;
+  const asc = await loadAssemblyScriptCompiler();
+  const stdout = createTerminalMemoryOutputStream();
+  const stderr = createTerminalMemoryOutputStream();
+
+  let result;
+  try {
+    result = await asc.compileString(
+      {
+        [sourceFileName]: scriptSource,
+      },
+      {
+        optimizeLevel: 2,
+        shrinkLevel: 1,
+        runtime: "stub",
+        noAssert: true,
+        noEmit: false,
+      },
+      {
+        stdout,
+        stderr,
+      },
+    );
+  } catch (error) {
+    throw new Error(`AssemblyScript compile failed: ${error.message}`);
+  }
+
+  const stdioLines = [stderr.toString(), stdout.toString(), result?.stderr?.toString?.() ?? "", result?.stdout?.toString?.() ?? ""]
+    .join("\n")
+    .trim();
+  if (result?.error) {
+    throw new Error(`AssemblyScript compile error: ${result.error.message}${stdioLines.length > 0 ? `\n${stdioLines}` : ""}`);
+  }
+  const emittedBinary = extractAssemblyScriptBinary(result, sourceFileName);
+  if (!(emittedBinary instanceof Uint8Array) || emittedBinary.byteLength === 0) {
+    const emittedOutputKeys =
+      result && typeof result === "object"
+        ? Object.keys(result).filter((key) => !["error", "stdout", "stderr", "stats"].includes(key))
+        : [];
+    const outputLines = emittedOutputKeys.length > 0 ? `\noutputs: ${emittedOutputKeys.join(", ")}` : "";
+    throw new Error(`AssemblyScript compile did not emit wasm bytes${stdioLines.length > 0 ? `\n${stdioLines}` : ""}${outputLines}`);
+  }
+
+  return {
+    manifest,
+    moduleBytes: emittedBinary,
+    hintCount,
+  };
+}
+
 async function executeTerminalCommand(commandLine) {
   const tokens = parseCommandTokens(commandLine);
   if (tokens.length === 0) {
@@ -1725,6 +2613,8 @@ async function executeTerminalCommand(commandLine) {
       root: rootTarget,
       manifest: resolveFsTarget(`${rootTarget.terminalPath}/manifest.json`),
       module: resolveFsTarget(`${rootTarget.terminalPath}/module.wasm`),
+      script: resolveFsTarget(`${rootTarget.terminalPath}/main.wks`),
+      assemblyScript: resolveFsTarget(`${rootTarget.terminalPath}/main.ts`),
       readme: resolveFsTarget(`${rootTarget.terminalPath}/README.md`),
     };
   };
@@ -1789,6 +2679,66 @@ async function executeTerminalCommand(commandLine) {
       manifestSource: manifestPath,
       moduleSource: modulePath,
     });
+  const sendRequestAsPrincipal = (fromPrincipal, method, payload = {}, timeoutMs = 8000) =>
+    sendRequest(method, payload, [], timeoutMs, {
+      fromPrincipal,
+    });
+  const createCompilerWorkspaceReadme = ({ appId, channel, scriptPath, language, compilerDetails }) =>
+    [
+      `# ${appId}`,
+      "",
+      "Compiled by `user.compiler`.",
+      "",
+      "Compiler source:",
+      `- script: ${scriptPath}`,
+      `- language: ${language}`,
+      ...Object.entries(compilerDetails ?? {}).map(([key, value]) => `- ${key}: ${value}`),
+      "",
+      "Next steps:",
+      `- run ${appId} ${channel}`,
+      `- nano ${TERMINAL_APP_WORKSPACE_DIR}/${appId}/manifest.json`,
+      `- app.publish ${appId} ${channel}`,
+    ].join("\n");
+  const parseAppCompileArguments = (commandTokens) => {
+    const options = {
+      language: "auto",
+    };
+    const positional = [];
+
+    for (let index = 1; index < commandTokens.length; index += 1) {
+      const token = commandTokens[index];
+      if (token === "--lang") {
+        if (index + 1 >= commandTokens.length) {
+          throw new Error("app.compile: missing value for --lang");
+        }
+        options.language = commandTokens[index + 1];
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("--lang=")) {
+        options.language = token.slice("--lang=".length);
+        continue;
+      }
+      if (token.startsWith("-")) {
+        throw new Error(`app.compile: unsupported option ${token}`);
+      }
+      positional.push(token);
+    }
+
+    if (positional.length < 2) {
+      throw new Error("app.compile usage: app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]");
+    }
+    if (positional.length > 3) {
+      throw new Error("app.compile: too many positional arguments");
+    }
+
+    return {
+      scriptPathRaw: positional[0],
+      appIdRaw: positional[1],
+      channelRaw: positional[2] ?? DEFAULT_USER_CHANNEL,
+      languageRaw: options.language,
+    };
+  };
 
   switch (command) {
     case "help":
@@ -1939,6 +2889,34 @@ async function executeTerminalCommand(commandLine) {
     }
     case "ps":
       return sendTerminalRequest("kernel.instances.list", {});
+    case "stdio.attach": {
+      const instanceId = requireArg(1, "instanceId");
+      return attachTerminalStdioSession(instanceId, {
+        announce: true,
+      });
+    }
+    case "stdin":
+    case "stdio.send": {
+      const instanceId = requireArg(1, "instanceId");
+      const rawInput = tokens.slice(2).join(" ");
+      if (rawInput.length === 0) {
+        throw new Error("stdin usage: stdin <instanceId> <text>");
+      }
+      const payload = rawInput.endsWith("\n") ? rawInput : `${rawInput}\n`;
+      return writeTerminalStdin(instanceId, payload);
+    }
+    case "stdio.detach": {
+      const instanceId = requireArg(1, "instanceId");
+      return closeTerminalStdioSession(instanceId, {
+        quiet: false,
+      });
+    }
+    case "stdio.list":
+      return {
+        sessions: Array.from(state.terminal.stdioSessions.values()).map((session) =>
+          describeTerminalStdioSession(session),
+        ),
+      };
     case "run":
     case "spawn": {
       const appId = normalizeTerminalAppId(requireArg(1, "appId"), "run appId");
@@ -1948,6 +2926,17 @@ async function executeTerminalCommand(commandLine) {
         packageRef: install.packageRef,
       });
       state.terminal.ownedInstances.add(spawn.instanceId);
+      let stdio = {
+        attached: false,
+        reason: "not-attached",
+      };
+      try {
+        stdio = await attachTerminalStdioSession(spawn.instanceId, {
+          announce: true,
+        });
+      } catch (error) {
+        appendLog("terminal", `stdio attach failed for ${spawn.instanceId}: ${error.message}`, "warn");
+      }
       return {
         install: {
           channel: install.channel,
@@ -1957,6 +2946,7 @@ async function executeTerminalCommand(commandLine) {
           localFallback: install.localFallback === true,
         },
         spawn,
+        stdio,
       };
     }
     case "app.create":
@@ -1976,6 +2966,10 @@ async function executeTerminalCommand(commandLine) {
         "- ipc",
         "",
         "Next steps:",
+        `- nano ${targets.script.terminalPath}`,
+        `- app.compile ${targets.script.terminalPath} ${appId} ${channel}`,
+        `- nano ${targets.assemblyScript.terminalPath}`,
+        `- app.compile --lang assemblyscript ${targets.assemblyScript.terminalPath} ${appId} ${channel}`,
         "- edit manifest.json to change metadata/capabilities",
         `- app.publish ${appId} ${channel}`,
         `- run ${appId} ${channel}`,
@@ -2005,6 +2999,22 @@ async function executeTerminalCommand(commandLine) {
       });
       registerTerminalPath(targets.module.terminalPath, "file");
 
+      await ensureWritableFileTarget(targets.script, "app.create");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: targets.script.kernelPath,
+        encoding: "utf8",
+        data: `${TERMINAL_COMPILER_SCRIPT_TEMPLATE.join("\n")}\n`,
+      });
+      registerTerminalPath(targets.script.terminalPath, "file");
+
+      await ensureWritableFileTarget(targets.assemblyScript, "app.create");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: targets.assemblyScript.kernelPath,
+        encoding: "utf8",
+        data: `${TERMINAL_COMPILER_ASSEMBLYSCRIPT_TEMPLATE.join("\n")}\n`,
+      });
+      registerTerminalPath(targets.assemblyScript.terminalPath, "file");
+
       await ensureWritableFileTarget(targets.readme, "app.create");
       await sendTerminalRequest("kernel.fs.write", {
         path: targets.readme.kernelPath,
@@ -2028,6 +3038,8 @@ async function executeTerminalCommand(commandLine) {
           root: targets.root.terminalPath,
           manifest: targets.manifest.terminalPath,
           module: targets.module.terminalPath,
+          script: targets.script.terminalPath,
+          assemblyScript: targets.assemblyScript.terminalPath,
           readme: targets.readme.terminalPath,
         },
         publish,
@@ -2076,6 +3088,146 @@ async function executeTerminalCommand(commandLine) {
         publish,
       };
     }
+    case "app.compile": {
+      const parsedArgs = parseAppCompileArguments(tokens);
+      const scriptTarget = resolveFsTarget(parsedArgs.scriptPathRaw);
+      const appId = normalizeTerminalAppId(parsedArgs.appIdRaw, "app.compile appId");
+      const channel = normalizeTerminalChannel(parsedArgs.channelRaw, "app.compile channel");
+      const language = resolveCompilerLanguage(parsedArgs.languageRaw, scriptTarget.terminalPath);
+      const targets = resolveUserlandAppTargets(appId);
+
+      assertTerminalReadAccess(scriptTarget.terminalPath, "app.compile", "file");
+      registerTerminalPath(scriptTarget.terminalPath, "file");
+      assertTerminalParentWritePermission(targets.root.terminalPath, "app.compile");
+      await ensureWritableFileTarget(targets.manifest, "app.compile");
+      await ensureWritableFileTarget(targets.module, "app.compile");
+      await ensureWritableFileTarget(targets.readme, "app.compile");
+
+      const compilerInstall = await installOrUseInstalledPackage(DEFAULT_CHANNEL, DEFAULT_COMPILER_APP_ID);
+      let compilerInstanceId = null;
+      try {
+        const compilerSpawn = await sendTerminalRequest("kernel.spawn", {
+          packageRef: compilerInstall.packageRef,
+        });
+        compilerInstanceId = compilerSpawn.instanceId;
+        state.terminal.ownedInstances.add(compilerInstanceId);
+
+        const scriptRead = await sendRequestAsPrincipal(compilerInstanceId, "kernel.fs.read", {
+          path: scriptTarget.kernelPath,
+          encoding: "utf8",
+        });
+        let compiledManifest;
+        let moduleBytes;
+        let compilerDetails = {};
+        if (language === "wks") {
+          const compiled = parseUserlandCompilerScript(scriptRead.data, {
+            appId,
+          });
+          compiledManifest = compiled.manifest;
+          moduleBytes = createConstantReturnWasmModule(compiled.returnValue);
+          compilerDetails = {
+            directives: compiled.directiveCount,
+            returnValue: compiled.returnValue,
+            capabilities: compiled.requiredCapabilities.join(", "),
+          };
+        } else if (language === "assemblyscript") {
+          const compiled = await compileAssemblyScriptSource(scriptRead.data, {
+            appId,
+            scriptPath: scriptTarget.terminalPath,
+          });
+          compiledManifest = compiled.manifest;
+          moduleBytes = compiled.moduleBytes;
+          compilerDetails = {
+            metadataHints: compiled.hintCount,
+            capabilities: compiled.manifest.requiredCapabilities.join(", "),
+            source: getTerminalBasename(scriptTarget.terminalPath),
+          };
+        } else {
+          throw new Error(`app.compile: unsupported language '${language}'`);
+        }
+
+        const moduleBase64 = encodeBytesToBase64(moduleBytes);
+        const manifestText = `${JSON.stringify(compiledManifest, null, 2)}\n`;
+        const readme = createCompilerWorkspaceReadme({
+          appId,
+          channel,
+          scriptPath: scriptTarget.terminalPath,
+          language,
+          compilerDetails,
+        });
+
+        await sendRequestAsPrincipal(compilerInstanceId, "kernel.fs.open", {
+          path: targets.root.kernelPath,
+          type: "dir",
+          create: true,
+        });
+        registerTerminalPath(targets.root.terminalPath, "dir");
+
+        await sendRequestAsPrincipal(compilerInstanceId, "kernel.fs.write", {
+          path: targets.manifest.kernelPath,
+          encoding: "utf8",
+          data: manifestText,
+        });
+        registerTerminalPath(targets.manifest.terminalPath, "file");
+
+        await sendRequestAsPrincipal(compilerInstanceId, "kernel.fs.write", {
+          path: targets.module.kernelPath,
+          encoding: "base64",
+          data: moduleBase64,
+        });
+        registerTerminalPath(targets.module.terminalPath, "file");
+
+        await sendRequestAsPrincipal(compilerInstanceId, "kernel.fs.write", {
+          path: targets.readme.kernelPath,
+          encoding: "utf8",
+          data: readme,
+        });
+        registerTerminalPath(targets.readme.terminalPath, "file");
+
+        const publish = await sendRequestAsPrincipal(compilerInstanceId, "kernel.package.publish", {
+          channel,
+          appId,
+          manifest: compiledManifest,
+          module: moduleBase64,
+          moduleEncoding: "base64",
+          manifestSource: targets.manifest.kernelPath,
+          moduleSource: targets.module.kernelPath,
+        });
+
+        return {
+          appId,
+          channel,
+          compiler: {
+            appId: compilerInstall.appId,
+            channel: compilerInstall.channel,
+            instanceId: compilerInstanceId,
+          },
+          script: {
+            path: scriptTarget.terminalPath,
+            language,
+            ...compilerDetails,
+          },
+          workspace: {
+            root: targets.root.terminalPath,
+            manifest: targets.manifest.terminalPath,
+            module: targets.module.terminalPath,
+            readme: targets.readme.terminalPath,
+          },
+          publish,
+        };
+      } finally {
+        if (typeof compilerInstanceId === "string") {
+          try {
+            await sendTerminalRequest("kernel.stop", {
+              instanceId: compilerInstanceId,
+            });
+          } catch (_error) {
+            // Compiler cleanup should not hide compile/publish failures.
+          }
+          state.terminal.ownedInstances.delete(compilerInstanceId);
+        }
+      }
+    }
     case "kill":
     case "stop": {
       const instanceId = requireArg(1, "instanceId");
@@ -2085,6 +3237,9 @@ async function executeTerminalCommand(commandLine) {
       }
       const stopped = await sendTerminalRequest("kernel.stop", {
         instanceId,
+      });
+      await closeTerminalStdioSession(instanceId, {
+        quiet: true,
       });
       state.terminal.ownedInstances.delete(instanceId);
       if (instanceId === state.terminal.editor.instanceId) {
@@ -2427,6 +3582,7 @@ async function runTerminalCommand(commandLine, { recordHistory = true } = {}) {
   if (raw.length === 0) {
     return;
   }
+  const command = raw.split(/\s+/u, 1)[0]?.toLowerCase() ?? "";
 
   if (recordHistory) {
     pushTerminalHistory(raw);
@@ -2439,6 +3595,16 @@ async function runTerminalCommand(commandLine, { recordHistory = true } = {}) {
     if (result !== null && result !== undefined) {
       const rendered = typeof result === "string" ? result : safeStringify(result);
       appendTerminalOutput(rendered);
+      if (
+        (command === "run" || command === "spawn") &&
+        result &&
+        typeof result === "object" &&
+        result.spawn &&
+        typeof result.spawn === "object" &&
+        !(result.stdio && typeof result.stdio === "object" && result.stdio.attached === true)
+      ) {
+        appendTerminalSpawnExecution(result.spawn);
+      }
       renderInspect(`Terminal: ${raw}`, result);
     }
   } catch (error) {
@@ -2899,7 +4065,10 @@ async function probePhase0() {
     instanceId: pingSession.instanceId,
   });
   const handleTypes = handleList.handles.map((handle) => handle.type).sort();
-  const minimalCaps = handleTypes.length === 2 && handleTypes[0] === "ipc" && handleTypes[1] === "log";
+  const requiredHandleTypes = ["ipc", "log", "stdin", "stdout", "stderr"];
+  const requiredPresent = requiredHandleTypes.every((type) => handleTypes.includes(type));
+  const forbiddenPresent = handleTypes.some((type) => type === "proc" || type === "net:http" || type === "net:ws");
+  const minimalCaps = requiredPresent && !forbiddenPresent;
   checks.push(makeProbeCheck("Ping app minimal capabilities", minimalCaps, `types=${handleTypes.join(", ")}`));
 
   const pingResult = await sendRequest("kernel.app.ping", {
@@ -3298,10 +4467,17 @@ async function probePhase5() {
   const probeChannel = DEFAULT_USER_CHANNEL;
   const probeEditorChannel = DEFAULT_CHANNEL;
   const probeWorkspaceRoot = `${TERMINAL_APP_WORKSPACE_DIR}/${probeAppId}`;
+  const compiledProbeAppId = `${probeAppId}-compiled`;
+  const compiledProbeWorkspaceRoot = `${TERMINAL_APP_WORKSPACE_DIR}/${compiledProbeAppId}`;
+  const probeScriptTerminalPath = `${probeWorkspaceRoot}/main.wks`;
+  const probeAssemblyScriptTerminalPath = `${probeWorkspaceRoot}/main.ts`;
   const probeManifestTerminalPath = `${probeWorkspaceRoot}/manifest.json`;
   const probeManifestKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/manifest.json`);
   const probeModuleKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/module.wasm`);
+  const probeScriptKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/main.wks`);
+  const probeAssemblyScriptKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/main.ts`);
   let spawnedProbeInstanceId = null;
+  let spawnedCompiledProbeInstanceId = null;
   try {
     const createResult = await executeTerminalCommand(`app.create ${probeAppId} ${probeChannel}`);
     const createdPackageRef = createResult?.publish?.packageRef ?? null;
@@ -3330,18 +4506,33 @@ async function probePhase5() {
       path: probeModuleKernelPath,
       encoding: "base64",
     });
+    const scriptRead = await sendTerminalRequest("kernel.fs.read", {
+      path: probeScriptKernelPath,
+      encoding: "utf8",
+    });
+    const assemblyScriptRead = await sendTerminalRequest("kernel.fs.read", {
+      path: probeAssemblyScriptKernelPath,
+      encoding: "utf8",
+    });
     let parsedManifest = null;
     try {
       parsedManifest = JSON.parse(manifestRead.data);
     } catch (_error) {
       parsedManifest = null;
     }
-    const workspaceFilesOk = parsedManifest?.id === probeAppId && typeof moduleRead.data === "string" && moduleRead.data.length > 0;
+    const workspaceFilesOk =
+      parsedManifest?.id === probeAppId &&
+      typeof moduleRead.data === "string" &&
+      moduleRead.data.length > 0 &&
+      typeof scriptRead.data === "string" &&
+      scriptRead.data.length > 0 &&
+      typeof assemblyScriptRead.data === "string" &&
+      assemblyScriptRead.data.length > 0;
     checks.push(
       makeProbeCheck(
         "Terminal scaffold files persisted",
         workspaceFilesOk,
-        `manifestId=${parsedManifest?.id ?? "invalid"}, moduleBase64Bytes=${moduleRead.data?.length ?? 0}`,
+        `manifestId=${parsedManifest?.id ?? "invalid"}, moduleBase64Bytes=${moduleRead.data?.length ?? 0}, scriptBytes=${scriptRead.data?.length ?? 0}, asBytes=${assemblyScriptRead.data?.length ?? 0}`,
       ),
     );
 
@@ -3458,11 +4649,64 @@ async function probePhase5() {
       ),
     );
 
+    const compileResult = await executeTerminalCommand(
+      `app.compile ${probeScriptTerminalPath} ${compiledProbeAppId} ${probeChannel}`,
+    );
+    const compiledPackageRef = compileResult?.publish?.packageRef ?? null;
+    const compileOk =
+      compileResult?.appId === compiledProbeAppId &&
+      compileResult?.channel === probeChannel &&
+      compiledPackageRef?.appId === compiledProbeAppId &&
+      compiledPackageRef?.channel === probeChannel &&
+      typeof compiledPackageRef?.manifestDigest === "string" &&
+      typeof compiledPackageRef?.moduleDigest === "string";
+    checks.push(
+      makeProbeCheck(
+        "Terminal app.compile script -> wasm publish",
+        compileOk,
+        safeStringify({
+          compiler: compileResult?.compiler ?? null,
+          script: compileResult?.script ?? null,
+          packageRef: compiledPackageRef,
+        }),
+      ),
+    );
+
+    const compiledRunResult = await executeTerminalCommand(`run ${compiledProbeAppId} ${probeChannel}`);
+    spawnedCompiledProbeInstanceId = compiledRunResult?.spawn?.instanceId ?? null;
+    const compiledRunOk =
+      typeof spawnedCompiledProbeInstanceId === "string" &&
+      compiledRunResult?.spawn?.appId === compiledProbeAppId &&
+      compiledRunResult?.install?.channel === probeChannel;
+    checks.push(
+      makeProbeCheck(
+        "Terminal run for compiled app",
+        compiledRunOk,
+        safeStringify(compiledRunResult?.spawn ?? null),
+      ),
+    );
+
     const packageState = await sendTerminalRequest("kernel.packages.list", {});
-    const indexed = Array.isArray(packageState.installs)
+    const publishedIndexed = Array.isArray(packageState.installs)
       ? packageState.installs.some((entry) => entry.channel === probeChannel && entry.appId === probeAppId)
       : false;
-    checks.push(makeProbeCheck("Published app visible in package index", indexed, `appId=${probeAppId}`));
+    checks.push(
+      makeProbeCheck(
+        "Published app visible in package index",
+        publishedIndexed,
+        `appId=${probeAppId}`,
+      ),
+    );
+    const compiledIndexed = Array.isArray(packageState.installs)
+      ? packageState.installs.some((entry) => entry.channel === probeChannel && entry.appId === compiledProbeAppId)
+      : false;
+    checks.push(
+      makeProbeCheck(
+        "Compiled app visible in package index",
+        compiledIndexed,
+        `appId=${compiledProbeAppId}`,
+      ),
+    );
   } catch (error) {
     checks.push(
       makeProbeCheck(
@@ -3472,6 +4716,17 @@ async function probePhase5() {
       ),
     );
   } finally {
+    if (typeof spawnedCompiledProbeInstanceId === "string") {
+      try {
+        await sendTerminalRequest("kernel.stop", {
+          instanceId: spawnedCompiledProbeInstanceId,
+        });
+      } catch (_error) {
+        // Probe cleanup should not fail the phase by itself.
+      }
+      state.terminal.ownedInstances.delete(spawnedCompiledProbeInstanceId);
+    }
+
     if (typeof spawnedProbeInstanceId === "string") {
       try {
         await sendTerminalRequest("kernel.stop", {
@@ -3498,6 +4753,11 @@ async function probePhase5() {
 
     try {
       await executeTerminalCommand(`rm -r ${probeWorkspaceRoot}`);
+    } catch (_error) {
+      // Probe cleanup should not fail the phase by itself.
+    }
+    try {
+      await executeTerminalCommand(`rm -r ${compiledProbeWorkspaceRoot}`);
     } catch (_error) {
       // Probe cleanup should not fail the phase by itself.
     }
@@ -3785,6 +5045,11 @@ function handleKernelEvent(envelope) {
           state.terminal.ownedInstances.delete(instanceId);
           resetTerminalEditorState();
         }
+        if (status !== "running" && state.terminal.stdioSessions.has(instanceId)) {
+          void closeTerminalStdioSession(instanceId, {
+            quiet: true,
+          });
+        }
       }
       renderWindowState();
       appendLog("kernel", `lifecycle ${instanceId} -> ${status}`);
@@ -3833,6 +5098,13 @@ function handleKernelEvent(envelope) {
       }
 
       renderWindowState();
+      break;
+    }
+    case "runtime.stdio": {
+      const payload = envelope.payload ?? {};
+      const reason = payload.reason ? ` (${payload.reason})` : "";
+      const subject = payload.instanceId ?? payload.ownerId ?? "unknown";
+      appendLog("stdio", `${payload.event ?? "event"} ${subject}${reason}`);
       break;
     }
     default:

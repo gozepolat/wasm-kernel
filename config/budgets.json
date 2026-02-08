@@ -1,15 +1,15 @@
 {
   "schema": "web-kernel.budgets.v1",
-  "version": "2026-02-08-editor",
+  "version": "2026-02-08-p1.5-stdio-pipes-terminal-routing",
   "limits": {
     "dist/index.html": 20000,
     "dist/service-worker.js": 8192,
-    "dist/shell/loader.js": 139264,
+    "dist/shell/loader.js": 181248,
     "dist/shell/windowing.js": 20480,
     "dist/shared/ipc.js": 6144,
     "dist/shared/shared-memory-ipc.js": 12288,
     "dist/worker/kernel.worker.js": 4096,
-    "dist/worker/runtime.js": 131072,
+    "dist/worker/runtime.js": 155648,
     "dist/worker/storage.js": 73728,
     "dist/channels/stable.json": 4096
   },
@@ -20,7 +20,7 @@
         "dist/worker/runtime.js",
         "dist/worker/storage.js"
       ],
-      "maxBytes": 204800
+      "maxBytes": 217088
     },
     "shell-critical-path": {
       "files": [
@@ -28,7 +28,7 @@
         "dist/shell/loader.js",
         "dist/shell/windowing.js"
       ],
-      "maxBytes": 172032
+      "maxBytes": 213248
     }
   }
 }

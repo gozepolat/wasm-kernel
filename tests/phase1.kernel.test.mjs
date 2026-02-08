@@ -46,6 +46,418 @@ function createRuntime(overrides = {}) {
   return { runtime, outbound };
 }
 
+function encodeUnsignedLeb128(value, fieldName) {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new TypeError(`${fieldName} must be a non-negative integer`);
+  }
+  const bytes = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining = Math.floor(remaining / 128);
+    if (remaining !== 0) {
+      byte |= 0x80;
+    }
+    bytes.push(byte);
+  } while (remaining !== 0);
+  return bytes;
+}
+
+function encodeWasmSection(sectionId, payloadBytes) {
+  return [sectionId, ...encodeUnsignedLeb128(payloadBytes.length, "section length"), ...payloadBytes];
+}
+
+function encodeWasmName(name) {
+  const bytes = Array.from(new TextEncoder().encode(name));
+  return [...encodeUnsignedLeb128(bytes.length, "name length"), ...bytes];
+}
+
+function writeU32LE(bytes, offset, value) {
+  bytes[offset] = value & 0xff;
+  bytes[offset + 1] = (value >>> 8) & 0xff;
+  bytes[offset + 2] = (value >>> 16) & 0xff;
+  bytes[offset + 3] = (value >>> 24) & 0xff;
+}
+
+function createWasiStdioProbeModuleBase64({
+  stdoutText = "stdout from wasm\n",
+  stderrText = "stderr from wasm\n",
+} = {}) {
+  const stdoutBytes = new TextEncoder().encode(stdoutText);
+  const stderrBytes = new TextEncoder().encode(stderrText);
+  const stdoutOffset = 32;
+  const stderrOffset = stdoutOffset + stdoutBytes.length;
+  const memoryImage = new Uint8Array(stderrOffset + stderrBytes.length);
+  writeU32LE(memoryImage, 0, stdoutOffset);
+  writeU32LE(memoryImage, 4, stdoutBytes.length);
+  writeU32LE(memoryImage, 16, stderrOffset);
+  writeU32LE(memoryImage, 20, stderrBytes.length);
+  memoryImage.set(stdoutBytes, stdoutOffset);
+  memoryImage.set(stderrBytes, stderrOffset);
+
+  const typeSectionPayload = [
+    ...encodeUnsignedLeb128(2, "type count"),
+    0x60,
+    ...encodeUnsignedLeb128(4, "fd_write param count"),
+    0x7f,
+    0x7f,
+    0x7f,
+    0x7f,
+    ...encodeUnsignedLeb128(1, "fd_write result count"),
+    0x7f,
+    0x60,
+    ...encodeUnsignedLeb128(0, "main param count"),
+    ...encodeUnsignedLeb128(0, "main result count"),
+  ];
+
+  const importSectionPayload = [
+    ...encodeUnsignedLeb128(1, "import count"),
+    ...encodeWasmName("wasi_snapshot_preview1"),
+    ...encodeWasmName("fd_write"),
+    0x00,
+    ...encodeUnsignedLeb128(0, "fd_write type index"),
+  ];
+
+  const functionSectionPayload = [
+    ...encodeUnsignedLeb128(1, "function count"),
+    ...encodeUnsignedLeb128(1, "main type index"),
+  ];
+
+  const memorySectionPayload = [
+    ...encodeUnsignedLeb128(1, "memory count"),
+    0x00,
+    ...encodeUnsignedLeb128(1, "memory initial pages"),
+  ];
+
+  const exportSectionPayload = [
+    ...encodeUnsignedLeb128(2, "export count"),
+    ...encodeWasmName("main"),
+    0x00,
+    ...encodeUnsignedLeb128(1, "main function index"),
+    ...encodeWasmName("memory"),
+    0x02,
+    ...encodeUnsignedLeb128(0, "memory index"),
+  ];
+
+  const functionBody = [
+    0x00,
+    0x41,
+    ...encodeUnsignedLeb128(1, "stdout fd"),
+    0x41,
+    ...encodeUnsignedLeb128(0, "stdout iovs pointer"),
+    0x41,
+    ...encodeUnsignedLeb128(1, "stdout iovs len"),
+    0x41,
+    ...encodeUnsignedLeb128(8, "stdout nwritten pointer"),
+    0x10,
+    ...encodeUnsignedLeb128(0, "fd_write function index"),
+    0x1a,
+    0x41,
+    ...encodeUnsignedLeb128(2, "stderr fd"),
+    0x41,
+    ...encodeUnsignedLeb128(16, "stderr iovs pointer"),
+    0x41,
+    ...encodeUnsignedLeb128(1, "stderr iovs len"),
+    0x41,
+    ...encodeUnsignedLeb128(24, "stderr nwritten pointer"),
+    0x10,
+    ...encodeUnsignedLeb128(0, "fd_write function index"),
+    0x1a,
+    0x0b,
+  ];
+
+  const codeSectionPayload = [
+    ...encodeUnsignedLeb128(1, "code body count"),
+    ...encodeUnsignedLeb128(functionBody.length, "code body length"),
+    ...functionBody,
+  ];
+
+  const dataSectionPayload = [
+    ...encodeUnsignedLeb128(1, "data segment count"),
+    0x00,
+    0x41,
+    ...encodeUnsignedLeb128(0, "data offset"),
+    0x0b,
+    ...encodeUnsignedLeb128(memoryImage.length, "data length"),
+    ...Array.from(memoryImage),
+  ];
+
+  const moduleBytes = [
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...encodeWasmSection(1, typeSectionPayload),
+    ...encodeWasmSection(2, importSectionPayload),
+    ...encodeWasmSection(3, functionSectionPayload),
+    ...encodeWasmSection(5, memorySectionPayload),
+    ...encodeWasmSection(7, exportSectionPayload),
+    ...encodeWasmSection(10, codeSectionPayload),
+    ...encodeWasmSection(11, dataSectionPayload),
+  ];
+
+  return Buffer.from(Uint8Array.from(moduleBytes)).toString("base64");
+}
+
+function createWasiEchoProbeModuleBase64() {
+  const bufferOffset = 64;
+  const bufferLength = 32;
+  const memoryImage = new Uint8Array(bufferOffset + bufferLength);
+
+  // fd_read iovec descriptor at [0..7]
+  writeU32LE(memoryImage, 0, bufferOffset);
+  writeU32LE(memoryImage, 4, bufferLength);
+  // fd_write iovec descriptor at [16..23]; len is patched at runtime from nread.
+  writeU32LE(memoryImage, 16, bufferOffset);
+  writeU32LE(memoryImage, 20, 0);
+
+  const typeSectionPayload = [
+    ...encodeUnsignedLeb128(2, "type count"),
+    0x60,
+    ...encodeUnsignedLeb128(4, "fd io param count"),
+    0x7f,
+    0x7f,
+    0x7f,
+    0x7f,
+    ...encodeUnsignedLeb128(1, "fd io result count"),
+    0x7f,
+    0x60,
+    ...encodeUnsignedLeb128(0, "main param count"),
+    ...encodeUnsignedLeb128(0, "main result count"),
+  ];
+
+  const importSectionPayload = [
+    ...encodeUnsignedLeb128(2, "import count"),
+    ...encodeWasmName("wasi_snapshot_preview1"),
+    ...encodeWasmName("fd_read"),
+    0x00,
+    ...encodeUnsignedLeb128(0, "fd_read type index"),
+    ...encodeWasmName("wasi_snapshot_preview1"),
+    ...encodeWasmName("fd_write"),
+    0x00,
+    ...encodeUnsignedLeb128(0, "fd_write type index"),
+  ];
+
+  const functionSectionPayload = [
+    ...encodeUnsignedLeb128(1, "function count"),
+    ...encodeUnsignedLeb128(1, "main type index"),
+  ];
+
+  const memorySectionPayload = [
+    ...encodeUnsignedLeb128(1, "memory count"),
+    0x00,
+    ...encodeUnsignedLeb128(1, "memory initial pages"),
+  ];
+
+  const exportSectionPayload = [
+    ...encodeUnsignedLeb128(2, "export count"),
+    ...encodeWasmName("main"),
+    0x00,
+    ...encodeUnsignedLeb128(2, "main function index"),
+    ...encodeWasmName("memory"),
+    0x02,
+    ...encodeUnsignedLeb128(0, "memory index"),
+  ];
+
+  const functionBody = [
+    0x00,
+    // fd_read(0, 0, 1, 8)
+    0x41,
+    ...encodeUnsignedLeb128(0, "stdin fd"),
+    0x41,
+    ...encodeUnsignedLeb128(0, "stdin iovs pointer"),
+    0x41,
+    ...encodeUnsignedLeb128(1, "stdin iovs len"),
+    0x41,
+    ...encodeUnsignedLeb128(8, "stdin nread pointer"),
+    0x10,
+    ...encodeUnsignedLeb128(0, "fd_read import index"),
+    0x1a,
+    // store nread into stdout iovec len field (offset 20)
+    0x41,
+    ...encodeUnsignedLeb128(20, "stdout iov len ptr"),
+    0x41,
+    ...encodeUnsignedLeb128(8, "stdin nread ptr"),
+    0x28,
+    0x02,
+    0x00,
+    0x36,
+    0x02,
+    0x00,
+    // fd_write(1, 16, 1, 24)
+    0x41,
+    ...encodeUnsignedLeb128(1, "stdout fd"),
+    0x41,
+    ...encodeUnsignedLeb128(16, "stdout iovs pointer"),
+    0x41,
+    ...encodeUnsignedLeb128(1, "stdout iovs len"),
+    0x41,
+    ...encodeUnsignedLeb128(24, "stdout nwritten pointer"),
+    0x10,
+    ...encodeUnsignedLeb128(1, "fd_write import index"),
+    0x1a,
+    0x0b,
+  ];
+
+  const codeSectionPayload = [
+    ...encodeUnsignedLeb128(1, "code body count"),
+    ...encodeUnsignedLeb128(functionBody.length, "code body length"),
+    ...functionBody,
+  ];
+
+  const dataSectionPayload = [
+    ...encodeUnsignedLeb128(1, "data segment count"),
+    0x00,
+    0x41,
+    ...encodeUnsignedLeb128(0, "data offset"),
+    0x0b,
+    ...encodeUnsignedLeb128(memoryImage.length, "data length"),
+    ...Array.from(memoryImage),
+  ];
+
+  const moduleBytes = [
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...encodeWasmSection(1, typeSectionPayload),
+    ...encodeWasmSection(2, importSectionPayload),
+    ...encodeWasmSection(3, functionSectionPayload),
+    ...encodeWasmSection(5, memorySectionPayload),
+    ...encodeWasmSection(7, exportSectionPayload),
+    ...encodeWasmSection(10, codeSectionPayload),
+    ...encodeWasmSection(11, dataSectionPayload),
+  ];
+
+  return Buffer.from(Uint8Array.from(moduleBytes)).toString("base64");
+}
+
+function createTraceProbeModuleBase64({
+  message = "hello from AssemblyScript",
+  value = 8,
+  taggedPointer = false,
+} = {}) {
+  const text = String(message);
+  const msgPtr = 32;
+  const charCodes = Array.from(text, (char) => char.charCodeAt(0));
+  const byteLength = charCodes.length * 2;
+  const memoryImage = new Uint8Array(msgPtr + byteLength);
+  writeU32LE(memoryImage, msgPtr - 4, byteLength);
+  for (let index = 0; index < charCodes.length; index += 1) {
+    const code = charCodes[index];
+    const byteOffset = msgPtr + index * 2;
+    memoryImage[byteOffset] = code & 0xff;
+    memoryImage[byteOffset + 1] = (code >>> 8) & 0xff;
+  }
+
+  const typeSectionPayload = [
+    ...encodeUnsignedLeb128(2, "type count"),
+    0x60,
+    ...encodeUnsignedLeb128(5, "trace param count"),
+    0x7f,
+    0x7f,
+    0x7f,
+    0x7f,
+    0x7f,
+    ...encodeUnsignedLeb128(0, "trace result count"),
+    0x60,
+    ...encodeUnsignedLeb128(0, "main param count"),
+    ...encodeUnsignedLeb128(0, "main result count"),
+  ];
+
+  const importSectionPayload = [
+    ...encodeUnsignedLeb128(1, "import count"),
+    ...encodeWasmName("env"),
+    ...encodeWasmName("trace"),
+    0x00,
+    ...encodeUnsignedLeb128(0, "trace type index"),
+  ];
+
+  const functionSectionPayload = [
+    ...encodeUnsignedLeb128(1, "function count"),
+    ...encodeUnsignedLeb128(1, "main type index"),
+  ];
+
+  const memorySectionPayload = [
+    ...encodeUnsignedLeb128(1, "memory count"),
+    0x00,
+    ...encodeUnsignedLeb128(1, "memory initial pages"),
+  ];
+
+  const exportSectionPayload = [
+    ...encodeUnsignedLeb128(2, "export count"),
+    ...encodeWasmName("main"),
+    0x00,
+    ...encodeUnsignedLeb128(1, "main function index"),
+    ...encodeWasmName("memory"),
+    0x02,
+    ...encodeUnsignedLeb128(0, "memory index"),
+  ];
+
+  const callPointer = taggedPointer ? msgPtr + 1 : msgPtr;
+
+  const functionBody = [
+    0x00,
+    0x41,
+    ...encodeUnsignedLeb128(callPointer, "message pointer"),
+    0x41,
+    ...encodeUnsignedLeb128(1, "argument count"),
+    0x41,
+    ...encodeUnsignedLeb128(value, "argument value"),
+    0x41,
+    ...encodeUnsignedLeb128(0, "arg2"),
+    0x41,
+    ...encodeUnsignedLeb128(0, "arg3"),
+    0x10,
+    ...encodeUnsignedLeb128(0, "trace import index"),
+    0x0b,
+  ];
+
+  const codeSectionPayload = [
+    ...encodeUnsignedLeb128(1, "code body count"),
+    ...encodeUnsignedLeb128(functionBody.length, "code body length"),
+    ...functionBody,
+  ];
+
+  const dataSectionPayload = [
+    ...encodeUnsignedLeb128(1, "data segment count"),
+    0x00,
+    0x41,
+    ...encodeUnsignedLeb128(0, "data offset"),
+    0x0b,
+    ...encodeUnsignedLeb128(memoryImage.length, "data length"),
+    ...Array.from(memoryImage),
+  ];
+
+  const moduleBytes = [
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...encodeWasmSection(1, typeSectionPayload),
+    ...encodeWasmSection(2, importSectionPayload),
+    ...encodeWasmSection(3, functionSectionPayload),
+    ...encodeWasmSection(5, memorySectionPayload),
+    ...encodeWasmSection(7, exportSectionPayload),
+    ...encodeWasmSection(10, codeSectionPayload),
+    ...encodeWasmSection(11, dataSectionPayload),
+  ];
+
+  return Buffer.from(Uint8Array.from(moduleBytes)).toString("base64");
+}
+
 async function boot(runtime, outbound) {
   runtime.start();
   assert.equal(outbound[0]?.method, "worker.ready");
@@ -332,6 +744,376 @@ test("phase1: userland editor package can read and write files via proc rights",
   });
   assert.equal(readFromEditor.ok, true);
   assert.equal(readFromEditor.result.data, "editor-write-ok");
+});
+
+test("phase1: userland compiler package can read scripts and publish compiled app artifacts", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+  const compiler = await spawn(runtime, outbound, "user.compiler");
+  assert.deepEqual(compiler.capabilities, ["log", "ipc", "proc"]);
+
+  const writeScript = await invoke(runtime, outbound, {
+    from: compiler.instanceId,
+    method: "kernel.fs.write",
+    payload: {
+      path: "/data/compiler/hello.wks",
+      data: "name \"Hello Compiled\"\nreturn 7\n",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(writeScript.ok, true);
+
+  const readScript = await invoke(runtime, outbound, {
+    from: compiler.instanceId,
+    method: "kernel.fs.read",
+    payload: {
+      path: "/data/compiler/hello.wks",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(readScript.ok, true);
+  assert.equal(readScript.result.data.includes("return 7"), true);
+
+  const publishFromCompiler = await invoke(runtime, outbound, {
+    from: compiler.instanceId,
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId: "user.phase1-compiler",
+      manifest: {
+        id: "user.phase1-compiler",
+        name: "Phase1 Compiler Publish",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: "AGFzbQEAAAA=",
+      moduleEncoding: "base64",
+      manifestSource: "/data/compiler/manifest.json",
+      moduleSource: "/data/compiler/module.wasm",
+    },
+  });
+  assert.equal(publishFromCompiler.ok, true);
+  assert.equal(publishFromCompiler.result.packageRef.appId, "user.phase1-compiler");
+});
+
+test("phase1: spawn executes wasm entrypoint and captures stdout/stderr", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+
+  const appId = "user.phase1-stdio";
+  const moduleBase64 = createWasiStdioProbeModuleBase64({
+    stdoutText: "hello from stdout\n",
+    stderrText: "hello from stderr\n",
+  });
+
+  const publish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId,
+      manifest: {
+        id: appId,
+        name: "Phase1 Stdio Probe",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: moduleBase64,
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(publish.ok, true);
+
+  const spawned = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publish.result.packageRef,
+    },
+  });
+  assert.equal(spawned.ok, true);
+  assert.equal(spawned.result.execution.status, "ok");
+  assert.equal(spawned.result.execution.entrypoint, "main");
+  assert.equal(spawned.result.execution.returnValue, null);
+  assert.equal(spawned.result.execution.stdout, "hello from stdout\n");
+  assert.equal(spawned.result.execution.stderr, "hello from stderr\n");
+
+  const stdioHandles = spawned.result.handles.filter((handle) =>
+    ["stdin", "stdout", "stderr"].includes(handle.type),
+  );
+  assert.equal(stdioHandles.length, 3);
+
+  const stdoutPipe = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId: spawned.result.instanceId,
+      stream: "stdout",
+    },
+  });
+  assert.equal(stdoutPipe.ok, true);
+
+  const stderrPipe = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId: spawned.result.instanceId,
+      stream: "stderr",
+    },
+  });
+  assert.equal(stderrPipe.ok, true);
+
+  const stdoutRead = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.read",
+    payload: {
+      pipeId: stdoutPipe.result.pipe.pipeId,
+    },
+  });
+  assert.equal(stdoutRead.ok, true);
+  assert.equal(stdoutRead.result.readCount, 1);
+  assert.equal(stdoutRead.result.chunks[0].data, "hello from stdout\n");
+
+  const stderrRead = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.read",
+    payload: {
+      pipeId: stderrPipe.result.pipe.pipeId,
+    },
+  });
+  assert.equal(stderrRead.ok, true);
+  assert.equal(stderrRead.result.readCount, 1);
+  assert.equal(stderrRead.result.chunks[0].data, "hello from stderr\n");
+});
+
+test("phase1: trace import decodes AssemblyScript message text on stdout", async () => {
+  const { runtime, outbound } = createRuntime();
+  await boot(runtime, outbound);
+
+  const appId = "user.phase1-trace";
+  const moduleBase64 = createTraceProbeModuleBase64({
+    message: "hello from AssemblyScript",
+    value: 8,
+  });
+
+  const publish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId,
+      manifest: {
+        id: appId,
+        name: "Phase1 Trace Probe",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: moduleBase64,
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(publish.ok, true);
+
+  const spawned = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publish.result.packageRef,
+    },
+  });
+  assert.equal(spawned.ok, true);
+  assert.equal(spawned.result.execution.status, "ok");
+  assert.equal(spawned.result.execution.stdout, "hello from AssemblyScript 8\n");
+});
+
+test("phase1: trace import tolerates tagged message pointers", async () => {
+  const { runtime, outbound } = createRuntime();
+  await boot(runtime, outbound);
+
+  const appId = "user.phase1-trace-tagged";
+  const moduleBase64 = createTraceProbeModuleBase64({
+    message: "hello from tagged pointer",
+    value: 8,
+    taggedPointer: true,
+  });
+
+  const publish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId,
+      manifest: {
+        id: appId,
+        name: "Phase1 Trace Tagged Probe",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: moduleBase64,
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(publish.ok, true);
+
+  const spawned = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publish.result.packageRef,
+    },
+  });
+  assert.equal(spawned.ok, true);
+  assert.equal(spawned.result.execution.status, "ok");
+  assert.equal(spawned.result.execution.stdout, "hello from tagged pointer 8\n");
+});
+
+test("phase1: spawn stdin seed is consumed through fd_read and surfaced on stdout", async () => {
+  const { runtime, outbound } = createRuntime();
+  await boot(runtime, outbound);
+
+  const appId = "user.phase1-stdio-echo";
+  const moduleBase64 = createWasiEchoProbeModuleBase64();
+
+  const publish = await invoke(runtime, outbound, {
+    method: "kernel.package.publish",
+    payload: {
+      channel: "user",
+      appId,
+      manifest: {
+        id: appId,
+        name: "Phase1 Stdio Echo Probe",
+        version: "0.1.0",
+        entry: "module.wasm",
+        requiredCapabilities: ["log", "ipc"],
+      },
+      module: moduleBase64,
+      moduleEncoding: "base64",
+    },
+  });
+  assert.equal(publish.ok, true);
+
+  const stdinText = "echo-from-stdin\n";
+  const spawned = await invoke(runtime, outbound, {
+    method: "kernel.spawn",
+    payload: {
+      packageRef: publish.result.packageRef,
+      stdio: {
+        stdin: stdinText,
+        stdinEncoding: "utf8",
+      },
+    },
+  });
+  assert.equal(spawned.ok, true);
+  assert.equal(spawned.result.execution.status, "ok");
+  assert.equal(spawned.result.execution.stdout, stdinText);
+
+  const stdoutPipe = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId: spawned.result.instanceId,
+      stream: "stdout",
+    },
+  });
+  assert.equal(stdoutPipe.ok, true);
+
+  const stdoutRead = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.read",
+    payload: {
+      pipeId: stdoutPipe.result.pipe.pipeId,
+      limit: 4,
+    },
+  });
+  assert.equal(stdoutRead.ok, true);
+  assert.equal(stdoutRead.result.readCount, 1);
+  assert.equal(stdoutRead.result.chunks[0].data, stdinText);
+});
+
+test("phase1: stdio pipe open/close and queue backpressure are deterministic", async () => {
+  const { runtime, outbound } = createRuntime({
+    maxStdioPipeQueueDepth: 2,
+    maxStdioPipeChunkBytes: 4,
+  });
+  await boot(runtime, outbound);
+
+  const spawned = await spawn(runtime, outbound);
+  const instanceId = spawned.instanceId;
+
+  const stdinOpen = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId,
+      stream: "stdin",
+    },
+  });
+  assert.equal(stdinOpen.ok, true);
+  const stdinPipeId = stdinOpen.result.pipe.pipeId;
+
+  const duplicateOpen = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId,
+      stream: "stdin",
+    },
+  });
+  assert.equal(duplicateOpen.ok, false);
+  assert.equal(duplicateOpen.error.code, "E_STATE");
+
+  const write1 = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.write",
+    payload: {
+      pipeId: stdinPipeId,
+      data: "abcd",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(write1.ok, true);
+  assert.equal(write1.result.wroteChunks, 1);
+
+  const write2 = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.write",
+    payload: {
+      pipeId: stdinPipeId,
+      data: "efgh",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(write2.ok, true);
+  assert.equal(write2.result.wroteChunks, 1);
+
+  const write3 = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.write",
+    payload: {
+      pipeId: stdinPipeId,
+      data: "ijkl",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(write3.ok, false);
+  assert.equal(write3.error.code, "E_QUEUE_FULL");
+
+  const closed = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.close",
+    payload: {
+      pipeId: stdinPipeId,
+    },
+  });
+  assert.equal(closed.ok, true);
+
+  const writeAfterClose = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.write",
+    payload: {
+      pipeId: stdinPipeId,
+      data: "after-close",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(writeAfterClose.ok, false);
+  assert.equal(writeAfterClose.error.code, "E_STDIO");
+
+  const reopened = await invoke(runtime, outbound, {
+    method: "kernel.stdio.pipe.open",
+    payload: {
+      instanceId,
+      stream: "stdin",
+    },
+  });
+  assert.equal(reopened.ok, true);
 });
 
 test("phase1: quotas for memory pages, ipc queue depth, and message size", async () => {

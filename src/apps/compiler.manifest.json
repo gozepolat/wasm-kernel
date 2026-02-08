@@ -1,0 +1,8 @@
+{
+  "id": "user.compiler",
+  "name": "Userland Script Compiler",
+  "version": "0.1.0",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc", "proc"],
+  "description": "A userland compiler package that transforms script files into runnable Wasm app artifacts."
+}

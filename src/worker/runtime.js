@@ -30,6 +30,10 @@ const DEFAULT_MAX_WS_CONNECTIONS = 8;
 const DEFAULT_MAX_WS_QUEUE_DEPTH = 32;
 const DEFAULT_MAX_WS_MESSAGE_BYTES = 32 * 1024;
 const DEFAULT_WS_CONNECT_TIMEOUT_MS = 5_000;
+const APP_STDIO_CAPTURE_MAX_CHARS = 8 * 1024;
+const DEFAULT_STDIO_PIPE_QUEUE_DEPTH = 64;
+const DEFAULT_STDIO_PIPE_CHUNK_BYTES = 1024;
+const DEFAULT_STDIO_PIPE_READ_LIMIT = 32;
 const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
 const DEFAULT_CHANNEL = "stable";
 const DEFAULT_LOCAL_CHANNEL = "user";
@@ -53,6 +57,15 @@ const HANDLE_RIGHTS = Object.freeze({
   log: Object.freeze(["emit"]),
   "net:http": Object.freeze(["request"]),
   "net:ws": Object.freeze(["connect", "send", "recv", "close"]),
+  stdin: Object.freeze(["write", "pipe"]),
+  stdout: Object.freeze(["read", "pipe"]),
+  stderr: Object.freeze(["read", "pipe"]),
+});
+
+const STDIO_STREAM_MODES = Object.freeze({
+  stdin: "write",
+  stdout: "read",
+  stderr: "read",
 });
 
 function isPlainObject(value) {
@@ -890,6 +903,23 @@ function resolveRequestedMemoryPages(payload, manifest) {
   return 0;
 }
 
+function ensureStdioStream(value, fieldName, code = "E_STDIO") {
+  const stream = ensureNonEmptyString(value, fieldName, code);
+  if (!Object.prototype.hasOwnProperty.call(STDIO_STREAM_MODES, stream)) {
+    throw new KernelError(code, `${fieldName} must be one of stdin, stdout, stderr`);
+  }
+  return stream;
+}
+
+function ensureStdioMode(rawValue, stream, fieldName, code = "E_STDIO") {
+  const expected = STDIO_STREAM_MODES[stream];
+  const mode = rawValue === undefined || rawValue === null ? expected : ensureNonEmptyString(rawValue, fieldName, code);
+  if (mode !== expected) {
+    throw new KernelError(code, `${fieldName} for ${stream} must be '${expected}'`);
+  }
+  return mode;
+}
+
 function normalizeKernelError(error) {
   const normalized = normalizeError(error);
   return {
@@ -897,6 +927,25 @@ function normalizeKernelError(error) {
     message: normalized.message,
     details: normalized.details,
   };
+}
+
+function normalizeWasmExecutionReturn(value) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) {
+      return value;
+    }
+    return String(value);
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  return String(value);
 }
 
 export class KernelRuntime {
@@ -915,6 +964,8 @@ export class KernelRuntime {
     maxWsQueueDepth = DEFAULT_MAX_WS_QUEUE_DEPTH,
     maxWsMessageBytes = DEFAULT_MAX_WS_MESSAGE_BYTES,
     maxWsConnectTimeoutMs = DEFAULT_WS_CONNECT_TIMEOUT_MS,
+    maxStdioPipeQueueDepth = DEFAULT_STDIO_PIPE_QUEUE_DEPTH,
+    maxStdioPipeChunkBytes = DEFAULT_STDIO_PIPE_CHUNK_BYTES,
     fetchImpl = globalThis.fetch,
     webSocketImpl = globalThis.WebSocket,
     runtimeUrl = null,
@@ -945,6 +996,8 @@ export class KernelRuntime {
     this.maxWsQueueDepth = ensurePositiveInteger(maxWsQueueDepth, "maxWsQueueDepth", "E_QUOTA");
     this.maxWsMessageBytes = ensurePositiveInteger(maxWsMessageBytes, "maxWsMessageBytes", "E_QUOTA");
     this.maxWsConnectTimeoutMs = ensurePositiveInteger(maxWsConnectTimeoutMs, "maxWsConnectTimeoutMs", "E_QUOTA");
+    this.maxStdioPipeQueueDepth = ensurePositiveInteger(maxStdioPipeQueueDepth, "maxStdioPipeQueueDepth", "E_QUOTA");
+    this.maxStdioPipeChunkBytes = ensurePositiveInteger(maxStdioPipeChunkBytes, "maxStdioPipeChunkBytes", "E_QUOTA");
 
     this.postMessage = postMessage;
     this.failBoot = failBoot;
@@ -998,6 +1051,8 @@ export class KernelRuntime {
     this.wsConnectionCounter = 1;
     this.wsConnections = new Map();
     this.wsConnectionsByInstance = new Map();
+    this.stdioPipeCounter = 1;
+    this.stdioPipes = new Map();
     this.netCounters = {
       httpStarted: 0,
       httpSucceeded: 0,
@@ -1745,6 +1800,14 @@ export class KernelRuntime {
       case "kernel.app.ping":
         this.assertPrincipalRight(from, "proc", "inspect", method);
         return this.handlePing(payload);
+      case "kernel.stdio.pipe.open":
+        return this.handleStdioPipeOpen(payload, from);
+      case "kernel.stdio.pipe.read":
+        return this.handleStdioPipeRead(payload, from);
+      case "kernel.stdio.pipe.write":
+        return this.handleStdioPipeWrite(payload, from);
+      case "kernel.stdio.pipe.close":
+        return this.handleStdioPipeClose(payload, from);
       case "kernel.app.net.request":
         return this.handleLegacyNetRequest(payload, from);
       case "kernel.net.http.request":
@@ -2177,6 +2240,772 @@ export class KernelRuntime {
     };
   }
 
+  requireInstanceRecord(instanceId, methodName) {
+    const instance = this.instances.get(instanceId);
+    if (!instance) {
+      throw new KernelError("E_NO_INSTANCE", `${methodName} unknown instance id: ${instanceId}`);
+    }
+    return instance;
+  }
+
+  createStdioStreamState(stream, mode) {
+    return {
+      stream,
+      mode,
+      queue: [],
+      nextChunkId: 1,
+      droppedChunks: 0,
+      pipeId: null,
+      closed: false,
+    };
+  }
+
+  createInstanceStdioState(instanceId) {
+    return {
+      ownerId: instanceId,
+      streams: {
+        stdin: this.createStdioStreamState("stdin", "write"),
+        stdout: this.createStdioStreamState("stdout", "read"),
+        stderr: this.createStdioStreamState("stderr", "read"),
+      },
+      handles: {
+        stdin: null,
+        stdout: null,
+        stderr: null,
+      },
+    };
+  }
+
+  requireInstanceStdioStream(instanceId, stream, methodName) {
+    const instance = this.requireInstanceRecord(instanceId, methodName);
+    const streamState = instance?.stdio?.streams?.[stream] ?? null;
+    if (!streamState) {
+      throw new KernelError("E_STDIO", `${methodName} missing stdio stream ${stream} for ${instanceId}`);
+    }
+    return {
+      instance,
+      streamState,
+    };
+  }
+
+  splitStdioTextChunks(text) {
+    if (text.length <= this.maxStdioPipeChunkBytes) {
+      return [text];
+    }
+    const chunks = [];
+    for (let offset = 0; offset < text.length; offset += this.maxStdioPipeChunkBytes) {
+      chunks.push(text.slice(offset, offset + this.maxStdioPipeChunkBytes));
+    }
+    return chunks;
+  }
+
+  splitStdioByteChunks(bytes) {
+    if (bytes.byteLength <= this.maxStdioPipeChunkBytes) {
+      return [new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))];
+    }
+    const chunks = [];
+    for (let offset = 0; offset < bytes.byteLength; offset += this.maxStdioPipeChunkBytes) {
+      const end = Math.min(offset + this.maxStdioPipeChunkBytes, bytes.byteLength);
+      chunks.push(new Uint8Array(bytes.buffer.slice(bytes.byteOffset + offset, bytes.byteOffset + end)));
+    }
+    return chunks;
+  }
+
+  pushStdioQueueEntry(streamState, entry, { methodName = "kernel.stdio", allowDrop = false } = {}) {
+    if (streamState.queue.length >= this.maxStdioPipeQueueDepth) {
+      if (!allowDrop) {
+        throw new KernelError("E_QUEUE_FULL", `${methodName} queue depth exceeded`, {
+          stream: streamState.stream,
+          maxQueueDepth: this.maxStdioPipeQueueDepth,
+          queueDepth: streamState.queue.length,
+        });
+      }
+      streamState.queue.shift();
+      streamState.droppedChunks += 1;
+    }
+    streamState.queue.push(entry);
+  }
+
+  appendInstanceStdioOutput(instance, stream, value, source = "app") {
+    if (!instance || !instance.stdio || typeof value !== "string" || value.length === 0) {
+      return;
+    }
+    const streamState = instance.stdio.streams?.[stream] ?? null;
+    if (!streamState || streamState.mode !== "read") {
+      return;
+    }
+
+    const chunks = this.splitStdioTextChunks(value);
+    const timestamp = new Date().toISOString();
+    for (const chunk of chunks) {
+      this.pushStdioQueueEntry(
+        streamState,
+        {
+          chunkId: streamState.nextChunkId,
+          data: chunk,
+          byteLength: TEXT_ENCODER.encode(chunk).byteLength,
+          timestamp,
+          source,
+        },
+        {
+          methodName: "kernel.spawn",
+          allowDrop: true,
+        },
+      );
+      streamState.nextChunkId += 1;
+    }
+  }
+
+  enqueueInstanceStdinBytes(instance, bytes, methodName = "kernel.stdio.pipe.write") {
+    if (!instance?.stdio) {
+      throw new KernelError("E_STDIO", `${methodName} instance does not expose stdin`);
+    }
+    const streamState = instance.stdio.streams?.stdin ?? null;
+    if (!streamState || streamState.mode !== "write") {
+      throw new KernelError("E_STDIO", `${methodName} stdin stream unavailable`);
+    }
+    if (streamState.closed) {
+      throw new KernelError("E_STATE", `${methodName} stdin stream is closed`);
+    }
+
+    const chunks = this.splitStdioByteChunks(bytes);
+    const availableSlots = this.maxStdioPipeQueueDepth - streamState.queue.length;
+    if (chunks.length > availableSlots) {
+      throw new KernelError("E_QUEUE_FULL", `${methodName} queue depth exceeded`, {
+        stream: "stdin",
+        requestedChunks: chunks.length,
+        queueDepth: streamState.queue.length,
+        maxQueueDepth: this.maxStdioPipeQueueDepth,
+      });
+    }
+
+    const timestamp = new Date().toISOString();
+    for (const chunk of chunks) {
+      this.pushStdioQueueEntry(
+        streamState,
+        {
+          chunkId: streamState.nextChunkId,
+          bytes: chunk,
+          byteLength: chunk.byteLength,
+          offset: 0,
+          timestamp,
+          source: "pipe.write",
+        },
+        {
+          methodName,
+          allowDrop: false,
+        },
+      );
+      streamState.nextChunkId += 1;
+    }
+    return chunks.length;
+  }
+
+  consumeInstanceStdinBytes(instance, maxBytes) {
+    if (!instance?.stdio || maxBytes <= 0) {
+      return new Uint8Array(0);
+    }
+    const streamState = instance.stdio.streams?.stdin ?? null;
+    if (!streamState) {
+      return new Uint8Array(0);
+    }
+
+    const output = new Uint8Array(maxBytes);
+    let written = 0;
+    while (written < maxBytes && streamState.queue.length > 0) {
+      const head = streamState.queue[0];
+      if (!(head?.bytes instanceof Uint8Array)) {
+        streamState.queue.shift();
+        continue;
+      }
+
+      const start = Number.isInteger(head.offset) && head.offset >= 0 ? head.offset : 0;
+      if (start >= head.bytes.byteLength) {
+        streamState.queue.shift();
+        continue;
+      }
+
+      const remaining = head.bytes.byteLength - start;
+      const toCopy = Math.min(remaining, maxBytes - written);
+      output.set(head.bytes.subarray(start, start + toCopy), written);
+      head.offset = start + toCopy;
+      written += toCopy;
+      if (head.offset >= head.bytes.byteLength) {
+        streamState.queue.shift();
+      }
+    }
+    return output.subarray(0, written);
+  }
+
+  describeStdioPipe(pipe, streamState) {
+    return {
+      pipeId: pipe.pipeId,
+      ownerId: pipe.ownerId,
+      instanceId: pipe.instanceId,
+      stream: pipe.stream,
+      mode: pipe.mode,
+      queueDepth: streamState.queue.length,
+      droppedChunks: streamState.droppedChunks,
+      streamClosed: streamState.closed,
+      createdAt: pipe.createdAt,
+    };
+  }
+
+  requireStdioPipe(pipeId, callerId, methodName) {
+    const pipe = this.stdioPipes.get(pipeId);
+    if (!pipe) {
+      throw new KernelError("E_STDIO", `${methodName} unknown pipe id: ${pipeId}`);
+    }
+    if (pipe.ownerId !== callerId) {
+      throw new KernelError("E_AUTH", `${methodName} denied: ${callerId} does not own ${pipeId}`);
+    }
+    const streamStateInfo = this.requireInstanceStdioStream(pipe.instanceId, pipe.stream, methodName);
+    return {
+      pipe,
+      ...streamStateInfo,
+    };
+  }
+
+  handleStdioPipeOpen(payload, callerId) {
+    const methodName = "kernel.stdio.pipe.open";
+    const request = ensurePayloadObject(payload, methodName);
+    const instanceId = ensureNonEmptyString(request.instanceId, `${methodName} instanceId`, "E_STDIO");
+    const stream = ensureStdioStream(request.stream, `${methodName} stream`, "E_STDIO");
+    const mode = ensureStdioMode(request.mode, stream, `${methodName} mode`, "E_STDIO");
+
+    if (callerId !== instanceId) {
+      this.assertPrincipalRight(callerId, "proc", "proxy", methodName);
+    }
+
+    const right = mode === "read" ? "read" : "write";
+    this.assertPrincipalRight(instanceId, stream, right, methodName);
+
+    const { instance, streamState } = this.requireInstanceStdioStream(instanceId, stream, methodName);
+    if (streamState.pipeId) {
+      throw new KernelError("E_STATE", `${methodName} ${instanceId}:${stream} already has an open pipe`, {
+        pipeId: streamState.pipeId,
+      });
+    }
+    if (streamState.closed && mode === "write") {
+      throw new KernelError("E_STATE", `${methodName} stdin stream is closed`);
+    }
+
+    const pipeId = `pipe-${this.stdioPipeCounter}`;
+    this.stdioPipeCounter += 1;
+    const pipe = {
+      pipeId,
+      ownerId: callerId,
+      instanceId,
+      stream,
+      mode,
+      createdAt: new Date().toISOString(),
+    };
+    this.stdioPipes.set(pipeId, pipe);
+    streamState.pipeId = pipeId;
+
+    return {
+      pipe: this.describeStdioPipe(pipe, streamState),
+      instanceStatus: instance.status,
+    };
+  }
+
+  handleStdioPipeRead(payload, callerId) {
+    const methodName = "kernel.stdio.pipe.read";
+    const request = ensurePayloadObject(payload, methodName);
+    const pipeId = ensureNonEmptyString(request.pipeId, `${methodName} pipeId`, "E_STDIO");
+    const limit =
+      request.limit === undefined
+        ? DEFAULT_STDIO_PIPE_READ_LIMIT
+        : ensurePositiveInteger(request.limit, `${methodName} limit`, "E_STDIO");
+
+    const { pipe, instance, streamState } = this.requireStdioPipe(pipeId, callerId, methodName);
+    if (pipe.mode !== "read") {
+      throw new KernelError("E_STATE", `${methodName} pipe ${pipeId} is not readable`, {
+        mode: pipe.mode,
+      });
+    }
+
+    const count = Math.min(limit, streamState.queue.length);
+    const drained = streamState.queue.splice(0, count);
+    const chunks = drained.map((entry) => ({
+      chunkId: entry.chunkId,
+      data:
+        typeof entry.data === "string"
+          ? entry.data
+          : entry.bytes instanceof Uint8Array
+            ? decodeBytesData(entry.bytes, "utf8")
+            : "",
+      byteLength: Number.isInteger(entry.byteLength) ? entry.byteLength : 0,
+      timestamp: entry.timestamp ?? null,
+      source: entry.source ?? null,
+    }));
+
+    return {
+      pipe: this.describeStdioPipe(pipe, streamState),
+      instanceStatus: instance.status,
+      readCount: chunks.length,
+      chunks,
+    };
+  }
+
+  handleStdioPipeWrite(payload, callerId) {
+    const methodName = "kernel.stdio.pipe.write";
+    const request = ensurePayloadObject(payload, methodName);
+    const pipeId = ensureNonEmptyString(request.pipeId, `${methodName} pipeId`, "E_STDIO");
+
+    const { pipe, instance, streamState } = this.requireStdioPipe(pipeId, callerId, methodName);
+    if (pipe.mode !== "write") {
+      throw new KernelError("E_STATE", `${methodName} pipe ${pipeId} is not writable`, {
+        mode: pipe.mode,
+      });
+    }
+    if (instance.status !== "running") {
+      throw new KernelError("E_STATE", `${methodName} requires a running instance`);
+    }
+    if (streamState.closed) {
+      throw new KernelError("E_STATE", `${methodName} stdin stream is closed`);
+    }
+
+    const encoding = this.resolveFsEncoding(request.encoding ?? "utf8", `${methodName} encoding`);
+    const bytes = this.coerceFsWriteBytes(request.data, encoding, methodName);
+    if (bytes.byteLength === 0) {
+      return {
+        pipe: this.describeStdioPipe(pipe, streamState),
+        wroteBytes: 0,
+        wroteChunks: 0,
+      };
+    }
+
+    const wroteChunks = this.enqueueInstanceStdinBytes(instance, bytes, methodName);
+    return {
+      pipe: this.describeStdioPipe(pipe, streamState),
+      wroteBytes: bytes.byteLength,
+      wroteChunks,
+    };
+  }
+
+  handleStdioPipeClose(payload, callerId) {
+    const methodName = "kernel.stdio.pipe.close";
+    const request = ensurePayloadObject(payload, methodName);
+    const pipeId = ensureNonEmptyString(request.pipeId, `${methodName} pipeId`, "E_STDIO");
+
+    const { pipe, streamState } = this.requireStdioPipe(pipeId, callerId, methodName);
+    this.stdioPipes.delete(pipeId);
+    if (streamState.pipeId === pipeId) {
+      streamState.pipeId = null;
+    }
+
+    return {
+      pipe: {
+        ...this.describeStdioPipe(pipe, streamState),
+        closedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  closeInstanceStdioPipes(instanceId, reason = "kernel.stop") {
+    const instance = this.instances.get(instanceId);
+    if (!instance?.stdio) {
+      return 0;
+    }
+
+    let closedPipeCount = 0;
+    const streams = instance.stdio.streams ?? {};
+    for (const stream of Object.keys(streams)) {
+      const streamState = streams[stream];
+      if (!streamState) {
+        continue;
+      }
+      streamState.closed = true;
+      if (!streamState.pipeId) {
+        continue;
+      }
+
+      const pipe = this.stdioPipes.get(streamState.pipeId);
+      if (pipe) {
+        this.stdioPipes.delete(streamState.pipeId);
+        closedPipeCount += 1;
+      }
+      streamState.pipeId = null;
+    }
+
+    this.emitEvent("runtime.stdio", {
+      event: "pipe.closed",
+      instanceId,
+      reason,
+      closedPipeCount,
+      timestamp: new Date().toISOString(),
+    });
+    return closedPipeCount;
+  }
+
+  closeOwnedStdioPipes(ownerId, reason = "owner.stop") {
+    let closedPipeCount = 0;
+    for (const [pipeId, pipe] of this.stdioPipes.entries()) {
+      if (pipe.ownerId !== ownerId) {
+        continue;
+      }
+      const instance = this.instances.get(pipe.instanceId);
+      const streamState = instance?.stdio?.streams?.[pipe.stream] ?? null;
+      if (streamState?.pipeId === pipeId) {
+        streamState.pipeId = null;
+      }
+      this.stdioPipes.delete(pipeId);
+      closedPipeCount += 1;
+    }
+
+    if (closedPipeCount > 0) {
+      this.emitEvent("runtime.stdio", {
+        event: "pipe.owner-closed",
+        ownerId,
+        reason,
+        closedPipeCount,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return closedPipeCount;
+  }
+
+  appendExecutionOutput(execution, stream, value) {
+    if (stream !== "stdout" && stream !== "stderr") {
+      return;
+    }
+    const text = typeof value === "string" ? value : String(value ?? "");
+    if (text.length === 0) {
+      return;
+    }
+
+    const key = stream;
+    const current = execution[key];
+    const remaining = APP_STDIO_CAPTURE_MAX_CHARS - current.length;
+
+    if (remaining <= 0) {
+      return;
+    }
+
+    if (text.length > remaining) {
+      execution[key] = `${current}${text.slice(0, remaining)}`;
+      return;
+    }
+
+    execution[key] = `${current}${text}`;
+  }
+
+  async executeSpawnEntrypoint({ compiledModule, instance = null }) {
+    const execution = {
+      attempted: true,
+      status: "skipped",
+      entrypoint: null,
+      returnValue: null,
+      stdout: "",
+      stderr: "",
+      error: null,
+    };
+
+    class WasmProcessExit extends Error {
+      constructor(code) {
+        super(`proc_exit(${code})`);
+        this.name = "WasmProcessExit";
+        this.code = code;
+      }
+    }
+
+    let wasmInstance = null;
+    const importedMemory = new WebAssembly.Memory({
+      initial: 2,
+      maximum: 256,
+    });
+
+    const coerceUnsigned = (value) => {
+      if (typeof value === "bigint") {
+        return Number(value & 0xffffffffn) >>> 0;
+      }
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) {
+        return 0;
+      }
+      return numeric >>> 0;
+    };
+
+    const getMemoryViews = () => {
+      const memory =
+        wasmInstance?.exports?.memory instanceof WebAssembly.Memory ? wasmInstance.exports.memory : importedMemory;
+      return {
+        bytes: new Uint8Array(memory.buffer),
+        dataView: new DataView(memory.buffer),
+      };
+    };
+
+    const decodeAssemblyScriptString = (pointer) => {
+      const raw = Number(pointer);
+      if (!Number.isFinite(raw)) {
+        return "";
+      }
+
+      const { bytes, dataView } = getMemoryViews();
+      const signed = raw | 0;
+      const candidates = [];
+      const addCandidate = (value) => {
+        if (!Number.isInteger(value)) {
+          return;
+        }
+        const pointerValue = (value >>> 0) & ~1;
+        if (pointerValue >= 4 && pointerValue <= bytes.byteLength && !candidates.includes(pointerValue)) {
+          candidates.push(pointerValue);
+        }
+      };
+
+      addCandidate(signed);
+      addCandidate(signed & 0x7fffffff);
+      addCandidate(~signed);
+      if (signed < 0) {
+        addCandidate(-signed);
+      }
+
+      for (const ptr of candidates) {
+        const lengthOffset = ptr - 4;
+        if (lengthOffset + 4 > bytes.byteLength || ptr % 2 !== 0) {
+          continue;
+        }
+        const byteLength = dataView.getUint32(lengthOffset, true);
+        if (
+          byteLength === 0 ||
+          byteLength % 2 !== 0 ||
+          byteLength > APP_STDIO_CAPTURE_MAX_CHARS * 8 ||
+          ptr + byteLength > bytes.byteLength
+        ) {
+          continue;
+        }
+
+        let codeUnits;
+        try {
+          codeUnits = new Uint16Array(bytes.buffer, ptr, byteLength / 2);
+        } catch {
+          continue;
+        }
+
+        let decoded = "";
+        for (let index = 0; index < codeUnits.length; index += 2048) {
+          decoded += String.fromCharCode(...codeUnits.subarray(index, index + 2048));
+        }
+        if (decoded.length > 0) {
+          return decoded;
+        }
+      }
+
+      return "";
+    };
+
+    const writeU32 = (pointer, value) => {
+      const { bytes, dataView } = getMemoryViews();
+      const offset = coerceUnsigned(pointer);
+      if (offset + 4 > bytes.byteLength) {
+        return false;
+      }
+      dataView.setUint32(offset, coerceUnsigned(value), true);
+      return true;
+    };
+
+    const recordExecutionStdio = (stream, text, source = "app") => {
+      this.appendExecutionOutput(execution, stream, text);
+      if (instance) {
+        this.appendInstanceStdioOutput(instance, stream, text, source);
+      }
+    };
+
+    const fdRead = (fdArg, iovsArg, iovsLenArg, nreadArg) => {
+      const { bytes, dataView } = getMemoryViews();
+      const fd = coerceUnsigned(fdArg);
+      if (fd !== 0) {
+        return 8;
+      }
+
+      const iovs = coerceUnsigned(iovsArg);
+      const iovsLen = Number(iovsLenArg);
+      if (!Number.isInteger(iovsLen) || iovsLen < 0) {
+        return 28;
+      }
+
+      const descriptors = [];
+      let maxReadableBytes = 0;
+      for (let index = 0; index < iovsLen; index += 1) {
+        const descriptorOffset = iovs + index * 8;
+        if (descriptorOffset + 8 > bytes.byteLength) {
+          return 21;
+        }
+        const chunkPtr = dataView.getUint32(descriptorOffset, true);
+        const chunkLen = dataView.getUint32(descriptorOffset + 4, true);
+        if (chunkPtr + chunkLen > bytes.byteLength) {
+          return 21;
+        }
+        descriptors.push({
+          chunkPtr,
+          chunkLen,
+        });
+        maxReadableBytes += chunkLen;
+      }
+
+      const inputBytes = this.consumeInstanceStdinBytes(instance, maxReadableBytes);
+      let copied = 0;
+      for (const descriptor of descriptors) {
+        if (copied >= inputBytes.byteLength) {
+          break;
+        }
+        const remaining = inputBytes.byteLength - copied;
+        const toCopy = Math.min(descriptor.chunkLen, remaining);
+        if (toCopy > 0) {
+          bytes.set(inputBytes.subarray(copied, copied + toCopy), descriptor.chunkPtr);
+          copied += toCopy;
+        }
+      }
+
+      if (!writeU32(coerceUnsigned(nreadArg), copied)) {
+        return 21;
+      }
+      return 0;
+    };
+
+    const fdWrite = (fdArg, iovsArg, iovsLenArg, nwrittenArg) => {
+      const { bytes, dataView } = getMemoryViews();
+      const fd = coerceUnsigned(fdArg);
+      const iovs = coerceUnsigned(iovsArg);
+      const iovsLen = Number(iovsLenArg);
+      if (!Number.isInteger(iovsLen) || iovsLen < 0) {
+        return 28;
+      }
+
+      let totalBytes = 0;
+      const parts = [];
+      for (let index = 0; index < iovsLen; index += 1) {
+        const descriptorOffset = iovs + index * 8;
+        if (descriptorOffset + 8 > bytes.byteLength) {
+          return 21;
+        }
+        const chunkPtr = dataView.getUint32(descriptorOffset, true);
+        const chunkLen = dataView.getUint32(descriptorOffset + 4, true);
+        if (chunkPtr + chunkLen > bytes.byteLength) {
+          return 21;
+        }
+        parts.push(bytes.subarray(chunkPtr, chunkPtr + chunkLen));
+        totalBytes += chunkLen;
+      }
+      if (!writeU32(coerceUnsigned(nwrittenArg), totalBytes)) {
+        return 21;
+      }
+
+      if (totalBytes > 0) {
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const part of parts) {
+          merged.set(part, offset);
+          offset += part.byteLength;
+        }
+        recordExecutionStdio(fd === 2 ? "stderr" : "stdout", TEXT_DECODER.decode(merged), "wasi.fd_write");
+      }
+      return 0;
+    };
+
+    const envBase = {
+      abort: (messagePointer, _file, line, column) => {
+        const message = decodeAssemblyScriptString(messagePointer);
+        const summary = `abort at ${Number(line) || 0}:${Number(column) || 0}${message ? `: ${message}` : ""}`;
+        recordExecutionStdio("stderr", `${summary}\n`, "env.abort");
+        throw new Error(summary);
+      },
+      trace: (messagePointer, argumentCount, ...rawArguments) => {
+        let message = decodeAssemblyScriptString(messagePointer);
+        let args = rawArguments;
+        if (!message && rawArguments.length > 0) {
+          const fallbackMessage = decodeAssemblyScriptString(rawArguments[0]);
+          if (fallbackMessage) {
+            message = fallbackMessage;
+            args = rawArguments.slice(1);
+          }
+        }
+        const declaredCount = Number(argumentCount);
+        const clampedCount = Number.isFinite(declaredCount)
+          ? Math.max(0, Math.min(args.length, declaredCount | 0))
+          : args.length;
+        const values = args
+          .slice(0, clampedCount)
+          .map((value) => (typeof value === "bigint" ? value.toString() : String(value)));
+        let line = message || "trace";
+        if (values.length > 0) {
+          line = `${line} ${values.join(" ")}`;
+        }
+        recordExecutionStdio("stdout", `${line}\n`, "env.trace");
+      },
+      seed: () => Date.now() >>> 0,
+      memory: importedMemory,
+    };
+
+    const wasiBase = {
+      fd_read: fdRead,
+      fd_write: fdWrite,
+      proc_exit: (codeArg) => {
+        throw new WasmProcessExit(coerceUnsigned(codeArg));
+      },
+    };
+
+    const noopImport = () => 0;
+    const createNamespace = (base) =>
+      new Proxy(base, {
+        get(target, key) {
+          if (typeof key !== "string") {
+            return Reflect.get(target, key);
+          }
+          if (Object.prototype.hasOwnProperty.call(target, key)) {
+            return target[key];
+          }
+          return noopImport;
+        },
+      });
+
+    try {
+      wasmInstance = await WebAssembly.instantiate(compiledModule, {
+        env: createNamespace(envBase),
+        wasi_snapshot_preview1: createNamespace(wasiBase),
+        wasi_unstable: createNamespace(wasiBase),
+      });
+    } catch (error) {
+      execution.status = "error";
+      execution.error = {
+        code: "E_APP_EXEC",
+        message: `Wasm instantiate failed: ${normalizeError(error).message}`,
+      };
+      recordExecutionStdio("stderr", `${execution.error.message}\n`, "wasm.instantiate");
+      return execution;
+    }
+
+    const exports = wasmInstance?.exports ?? {};
+    execution.entrypoint = typeof exports._start === "function" ? "_start" : typeof exports.main === "function" ? "main" : null;
+    if (!execution.entrypoint) {
+      execution.status = "skipped";
+      return execution;
+    }
+
+    try {
+      execution.returnValue = normalizeWasmExecutionReturn(exports[execution.entrypoint]());
+      execution.status = "ok";
+    } catch (error) {
+      if (error instanceof WasmProcessExit && error.code === 0) {
+        execution.status = "ok";
+      } else {
+        execution.status = "error";
+        execution.error = {
+          code: "E_APP_EXEC",
+          message:
+            error instanceof WasmProcessExit
+              ? `Wasm process exited with code ${error.code}`
+              : `Wasm ${execution.entrypoint} failed: ${normalizeError(error).message}`,
+        };
+        recordExecutionStdio("stderr", `${execution.error.message}\n`, "wasm.entrypoint");
+      }
+    }
+
+    return execution;
+  }
+
   async handleSpawn(payload) {
     const packageRef = ensurePackageRef(payload, "kernel.spawn");
     const loadedPackage = await this.loadInstalledPackage(packageRef, "kernel.spawn");
@@ -2193,8 +3022,9 @@ export class KernelRuntime {
       });
     }
 
+    let compiledModule;
     try {
-      await WebAssembly.compile(wasmBytes);
+      compiledModule = await WebAssembly.compile(wasmBytes);
     } catch (error) {
       throw new KernelError("E_ARTIFACT", `Invalid Wasm artifact: ${normalizeError(error).message}`);
     }
@@ -2214,8 +3044,31 @@ export class KernelRuntime {
       memoryPages,
       mailbox: [],
       createdAt: new Date().toISOString(),
+      stdio: this.createInstanceStdioState(instanceId),
     };
     this.instances.set(instanceId, instance);
+
+    const stdinHandle = this.handleTable.create({
+      ownerId: instanceId,
+      type: "stdin",
+      rights: HANDLE_RIGHTS.stdin,
+      transferable: false,
+    });
+    const stdoutHandle = this.handleTable.create({
+      ownerId: instanceId,
+      type: "stdout",
+      rights: HANDLE_RIGHTS.stdout,
+      transferable: false,
+    });
+    const stderrHandle = this.handleTable.create({
+      ownerId: instanceId,
+      type: "stderr",
+      rights: HANDLE_RIGHTS.stderr,
+      transferable: false,
+    });
+    instance.stdio.handles.stdin = stdinHandle.handleId;
+    instance.stdio.handles.stdout = stdoutHandle.handleId;
+    instance.stdio.handles.stderr = stderrHandle.handleId;
 
     if (grantedCapabilities.includes("log")) {
       this.handleTable.create({
@@ -2260,11 +3113,37 @@ export class KernelRuntime {
       });
     }
 
+    const spawnStdio = isPlainObject(payload?.stdio) ? payload.stdio : null;
+    if (spawnStdio && Object.prototype.hasOwnProperty.call(spawnStdio, "stdin")) {
+      const stdinEncoding = this.resolveFsEncoding(
+        spawnStdio.stdinEncoding ?? "utf8",
+        "kernel.spawn stdio.stdinEncoding",
+      );
+      const stdinBytes = this.coerceFsWriteBytes(spawnStdio.stdin, stdinEncoding, "kernel.spawn stdio.stdin");
+      if (stdinBytes.byteLength > 0) {
+        this.enqueueInstanceStdinBytes(instance, stdinBytes, "kernel.spawn stdio.stdin");
+      }
+    }
+
+    const execution = await this.executeSpawnEntrypoint({
+      compiledModule,
+      instance,
+    });
+    instance.lastExecution = {
+      status: execution.status,
+      entrypoint: execution.entrypoint,
+      returnValue: execution.returnValue,
+      stdoutBytes: execution.stdout.length,
+      stderrBytes: execution.stderr.length,
+      error: execution.error ? cloneSerializable(execution.error) : null,
+    };
+
     this.emitLifecycle(instanceId, instance.status);
     this.emitLog(instanceId, "info", "demo app spawned", {
       appId: manifest.id,
       capabilities: grantedCapabilities,
       memoryPages,
+      execution: cloneSerializable(instance.lastExecution),
       packageRef: {
         channel: packageRef.channel,
         appId: packageRef.appId,
@@ -2287,6 +3166,27 @@ export class KernelRuntime {
         manifestDigest: packageRef.manifestDigest,
         moduleDigest: packageRef.moduleDigest,
       },
+      stdio: {
+        streams: {
+          stdin: {
+            handleId: instance.stdio.handles.stdin,
+            mode: "write",
+          },
+          stdout: {
+            handleId: instance.stdio.handles.stdout,
+            mode: "read",
+          },
+          stderr: {
+            handleId: instance.stdio.handles.stderr,
+            mode: "read",
+          },
+        },
+        pipeLimits: {
+          maxQueueDepth: this.maxStdioPipeQueueDepth,
+          maxChunkBytes: this.maxStdioPipeChunkBytes,
+        },
+      },
+      execution: cloneSerializable(execution),
       signatures: cloneSerializable(loadedPackage.signatures),
     };
   }
@@ -3260,6 +4160,8 @@ export class KernelRuntime {
     this.activeHttpRequests = Math.max(0, this.activeHttpRequests - this.getInstanceHttpInflight(instanceId));
     this.httpInflightByInstance.delete(instanceId);
     const closedSocketCount = this.closeInstanceSockets(instanceId, "kernel.stop");
+    const closedStdioPipeCount = this.closeInstanceStdioPipes(instanceId, "kernel.stop");
+    const closedOwnedStdioPipeCount = this.closeOwnedStdioPipes(instanceId, "kernel.stop owner");
 
     const revokedHandles = this.handleTable.revokeOwner(instanceId);
     this.emitLifecycle(instanceId, instance.status);
@@ -3269,6 +4171,8 @@ export class KernelRuntime {
       status: instance.status,
       revokedHandleCount: revokedHandles.length,
       closedSocketCount,
+      closedStdioPipeCount,
+      closedOwnedStdioPipeCount,
     };
   }
 
@@ -3302,6 +4206,8 @@ export class KernelRuntime {
         maxWsConnections: this.maxWsConnections,
         maxWsQueueDepth: this.maxWsQueueDepth,
         maxWsMessageBytes: this.maxWsMessageBytes,
+        maxStdioPipeQueueDepth: this.maxStdioPipeQueueDepth,
+        maxStdioPipeChunkBytes: this.maxStdioPipeChunkBytes,
       },
       usage: {
         runningInstanceCount: instances.filter((instance) => instance.status === "running").length,
