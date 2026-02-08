@@ -184,6 +184,59 @@
         gap: 0.55rem;
       }
 
+      .phase-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        gap: 0.7rem;
+        margin-top: 0.7rem;
+      }
+
+      .phase-card {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 0.72rem;
+        background: rgba(255, 255, 255, 0.76);
+      }
+
+      .phase-card h3 {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.45rem;
+        margin-bottom: 0.45rem;
+      }
+
+      .phase-summary {
+        border-radius: 999px;
+        padding: 0.15rem 0.5rem;
+        font-size: 0.72rem;
+        letter-spacing: 0.02em;
+        text-transform: uppercase;
+        background: #d9e6f3;
+        color: #294258;
+      }
+
+      .phase-summary[data-state="running"] {
+        background: #f7e8be;
+        color: #6f5614;
+      }
+
+      .phase-summary[data-state="pass"] {
+        background: #d5f1e3;
+        color: #0c5c37;
+      }
+
+      .phase-summary[data-state="fail"] {
+        background: #f7ddd6;
+        color: #8a3422;
+      }
+
+      .phase-card pre {
+        margin-top: 0;
+        min-height: 120px;
+        max-height: 28vh;
+      }
+
       .window-card {
         border: 1px solid var(--line);
         border-radius: 10px;
@@ -235,6 +288,21 @@
         min-height: 260px;
         margin-top: 0.9rem;
       }
+
+      .terminal-shell {
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .terminal-shell input {
+        font-family: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
+      }
+
+      #terminal-output {
+        min-height: 180px;
+        max-height: 38vh;
+        font-family: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
+      }
     </style>
   </head>
   <body>
@@ -262,6 +330,94 @@
           <button id="spawn-net-btn" type="button" class="alt" disabled>Spawn Net App</button>
           <button id="handles-btn" type="button" disabled>List Net Handles</button>
           <button id="net-state-btn" type="button" disabled>Inspect Net State</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Phase Debugger</h2>
+        <p class="hint">Run deterministic phase probes (`0 -> 5`) to showcase and troubleshoot each system slice.</p>
+        <div class="actions">
+          <button id="phase-run-all-btn" type="button" class="alt" disabled>Run All Phases</button>
+          <button id="phase-0-btn" type="button" disabled>Phase 0</button>
+          <button id="phase-1-btn" type="button" disabled>Phase 1</button>
+          <button id="phase-2-btn" type="button" disabled>Phase 2</button>
+          <button id="phase-3-btn" type="button" disabled>Phase 3</button>
+          <button id="phase-4-btn" type="button" disabled>Phase 4</button>
+          <button id="phase-5-btn" type="button" disabled>Phase 5</button>
+        </div>
+        <div class="phase-grid">
+          <article class="phase-card">
+            <h3>
+              Phase 0
+              <span id="phase-0-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-0-output" aria-live="polite">Not run.</pre>
+          </article>
+          <article class="phase-card">
+            <h3>
+              Phase 1
+              <span id="phase-1-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-1-output" aria-live="polite">Not run.</pre>
+          </article>
+          <article class="phase-card">
+            <h3>
+              Phase 2
+              <span id="phase-2-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-2-output" aria-live="polite">Not run.</pre>
+          </article>
+          <article class="phase-card">
+            <h3>
+              Phase 3
+              <span id="phase-3-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-3-output" aria-live="polite">Not run.</pre>
+          </article>
+          <article class="phase-card">
+            <h3>
+              Phase 4
+              <span id="phase-4-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-4-output" aria-live="polite">Not run.</pre>
+          </article>
+          <article class="phase-card">
+            <h3>
+              Phase 5
+              <span id="phase-5-summary" class="phase-summary" data-state="idle">Not run</span>
+            </h3>
+            <pre id="phase-5-output" aria-live="polite">Not run.</pre>
+          </article>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Userland Terminal</h2>
+        <p class="hint">
+          CLI bridge backed by the <code>user.terminal</code> package. Commands execute via the terminal app principal.
+        </p>
+        <div class="meta">
+          <p>Terminal Status: <strong id="terminal-status">uninitialized</strong></p>
+          <p>Terminal Instance: <strong id="terminal-instance">none</strong></p>
+        </div>
+        <div class="terminal-shell">
+          <label>
+            Command
+            <input
+              id="terminal-command-input"
+              type="text"
+              placeholder="help"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
+          <div class="actions">
+            <button id="terminal-run-btn" type="button" disabled>Run Command</button>
+            <button id="terminal-help-btn" type="button" class="alt" disabled>Help</button>
+            <button id="terminal-open-btn" type="button" class="alt" disabled>Start Terminal</button>
+            <button id="terminal-clear-btn" type="button" class="warn">Clear Output</button>
+          </div>
+          <pre id="terminal-output" aria-live="polite">Terminal idle. Use `help` after boot.</pre>
         </div>
       </section>
 

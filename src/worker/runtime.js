@@ -15,7 +15,7 @@ import {
 } from "../shared/shared-memory-ipc.js";
 import { StorageController, decodeBytesData, encodeStringData } from "./storage.js";
 
-const SUPPORTED_CAPABILITIES = Object.freeze(["log", "ipc", "net:http", "net:ws"]);
+const SUPPORTED_CAPABILITIES = Object.freeze(["log", "ipc", "net:http", "net:ws", "proc"]);
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -2002,6 +2002,14 @@ export class KernelRuntime {
         type: "ipc",
         rights: HANDLE_RIGHTS.ipc,
         transferable: true,
+      });
+    }
+    if (grantedCapabilities.includes("proc")) {
+      this.handleTable.create({
+        ownerId: instanceId,
+        type: "proc",
+        rights: HANDLE_RIGHTS.proc,
+        transferable: false,
       });
     }
     if (grantedCapabilities.includes("net:http")) {

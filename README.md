@@ -1,68 +1,129 @@
 # Web kernel
 
-A tiny, offline-first client runtime delivered as static web assets (JS + Wasm) that can load, verify, cache, and run Wasm apps with a small set of OS-like primitives.
+Static-first, offline-first browser runtime (shell + one kernel worker) for loading, verifying, caching, and running Wasm apps with capability-gated OS-like primitives.
 
-## Phase 0 quickstart
+## Quickstart
 
-Run isolated build + smoke test in Docker:
+Run build + tests in Docker:
 
 ```bash
 ./run.sh loop
 ```
 
-Build static artifacts into `dist/`:
+Build static assets into `dist/`:
 
 ```bash
 ./run.sh build
 ```
 
-Serve the built shell from Docker on `http://localhost:8080`:
+Serve runtime:
 
 ```bash
 ./run.sh serve
 ```
 
-Serve with COOP/COEP headers for performance-mode testing:
+Serve with COOP/COEP headers (performance-mode checks):
 
 ```bash
 ./run.sh serve-performance
 ```
 
-## UI debug flow (Phase 4)
+## Phase debugger UI
 
-In the served shell:
+The shell now includes a `Phase Debugger` panel with:
 
-1. Wait for boot; the ping demo app is auto-installed and spawned.
-2. Click `Spawn Net App` (default app id: `demo.net-debug`).
-3. Use `Send HTTP Request` for capability-gated HTTP.
-4. Use `Connect`, `Send`, `Recv`, and `Close` for WebSocket lifecycle checks (default endpoint: `wss://ws.postman-echo.com/raw`).
-5. Use `List Net Handles` and `Inspect Net State` for policy/quota introspection.
+- `Run All Phases`
+- `Phase 0` ... `Phase 5` single-phase probes
+- Per-phase pass/fail summary and component-level output
 
-## Optional features (Phase 5)
+Phase probe coverage:
 
-### Shell window/session model
+- Phase 0: boot handshake, worker count, envelope schema, spawn, ping/log path, minimal capabilities
+- Phase 1: handle rights, IPC send/recv, transfer rule rejection, quota visibility
+- Phase 2: storage mounts, persistence status, `/tmp` behavior, `/pkg` immutability, export/import path
+- Phase 3: channel resolution, digest install/index, spawn source restriction, service worker path
+- Phase 4: net handles/policies, HTTP/WS policy enforcement, live HTTP path, net observability
+- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, window model transitions
 
-- Use `Open Ping Window` / `Open Net Window` to create multiple shell-managed app sessions.
-- Focus and close sessions from the `Window Sessions` panel.
-- Layout/preferences are persisted in `/data/shell/layout.v1.json` with schema/version checks and automatic reset on corrupt state.
+## Userland terminal CLI
 
-### Signature policy
+The shell now includes a `Userland Terminal` panel backed by the `user.terminal` package in `channels/stable.json`.
 
-- Channel pointer app artifacts now support optional signature metadata fields:
-  - `sig`
-  - `keyId`
-  - `alg`
-- Runtime trust policy is configurable via `KernelRuntime({ signaturePolicy })`.
-- Supported HMAC algorithm aliases: `HS256` and `HMAC-SHA256`.
+- Terminal app manifest: `src/apps/terminal.manifest.json`
+- Required capabilities: `log`, `ipc`, `proc`
+- CLI requests execute from the terminal app principal (not ambient shell authority)
+- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
+- Linux-style permission guardrails are enforced for terminal fs operations (owner/group/mode checks with `EACCES`/`EPERM` semantics).
 
-### Performance mode
+## State diagrams
 
-- Request performance mode by loading the shell with `?mode=performance`.
-- Shared-memory IPC fast path is enabled only when:
-  - mode is requested,
-  - runtime is `crossOriginIsolated`,
-  - `SharedArrayBuffer`/`Atomics` are available.
-- Baseline `postMessage` transport remains the fallback/default.
-- Header templates for isolated deployment are included:
+### Runtime lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> ShellLoaded
+    ShellLoaded --> WorkerBooting: loader starts kernel.worker
+    WorkerBooting --> WorkerReady: worker.ready
+    WorkerReady --> HandshakeComplete: worker.ack
+    HandshakeComplete --> RuntimeReady
+    RuntimeReady --> PackageInstall: kernel.package.install
+    PackageInstall --> RuntimeReady
+    RuntimeReady --> AppSpawned: kernel.spawn
+    AppSpawned --> RuntimeReady: kernel.stop
+    RuntimeReady --> RuntimeError: worker.error / protocol failure
+    RuntimeError --> [*]
+```
+
+### Package + verification pipeline
+
+```mermaid
+stateDiagram-v2
+    [*] --> ResolvePointer
+    ResolvePointer --> FetchArtifacts
+    FetchArtifacts --> VerifyDigest
+    VerifyDigest --> VerifySignature
+    VerifySignature --> PersistPkg
+    PersistPkg --> UpdateInstallIndex
+    UpdateInstallIndex --> SpawnReady
+    VerifyDigest --> InstallFailed: digest mismatch
+    VerifySignature --> InstallFailed: signature policy fail
+    PersistPkg --> InstallFailed: storage/write error
+    InstallFailed --> [*]
+    SpawnReady --> [*]
+```
+
+### Networking + socket lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoSocket
+    NoSocket --> Connecting: kernel.net.ws.connect
+    Connecting --> Open: onopen
+    Connecting --> Closed: timeout/connect failure
+    Open --> Open: ws.send / ws.recv
+    Open --> Closing: kernel.net.ws.close or kernel.stop
+    Closing --> Closed
+    Closed --> NoSocket
+```
+
+### Runtime mode selection
+
+```mermaid
+stateDiagram-v2
+    [*] --> Baseline
+    Baseline --> PerformanceRequested: ?mode=performance
+    PerformanceRequested --> PerformanceActive: crossOriginIsolated + SAB + Atomics
+    PerformanceRequested --> BaselineFallback: missing requirements
+    BaselineFallback --> Baseline
+    PerformanceActive --> Baseline: reload without performance mode
+```
+
+## Optional feature notes (Phase 5)
+
+- Shell window/session model persists layout in `/data/shell/layout.v1.json`.
+- Userland terminal package (`user.terminal`) provides a command line bridge for runtime/package/fs operations.
+- Signature metadata fields supported in pointers/manifests: `sig`, `keyId`, `alg`.
+- Performance mode requires cross-origin isolation; fallback transport remains `postMessage`.
+- COOP/COEP deployment templates:
   - `templates/_headers.performance-mode`
   - `templates/nginx.performance-mode.conf`

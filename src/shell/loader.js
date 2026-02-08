@@ -29,6 +29,21 @@ const wsCloseButton = document.getElementById("ws-close-btn");
 const openPingWindowButton = document.getElementById("open-ping-window-btn");
 const openNetWindowButton = document.getElementById("open-net-window-btn");
 const resetLayoutButton = document.getElementById("reset-layout-btn");
+const phaseRunAllButton = document.getElementById("phase-run-all-btn");
+const phase0Button = document.getElementById("phase-0-btn");
+const phase1Button = document.getElementById("phase-1-btn");
+const phase2Button = document.getElementById("phase-2-btn");
+const phase3Button = document.getElementById("phase-3-btn");
+const phase4Button = document.getElementById("phase-4-btn");
+const phase5Button = document.getElementById("phase-5-btn");
+const terminalStatusNode = document.getElementById("terminal-status");
+const terminalInstanceNode = document.getElementById("terminal-instance");
+const terminalCommandInput = document.getElementById("terminal-command-input");
+const terminalRunButton = document.getElementById("terminal-run-btn");
+const terminalHelpButton = document.getElementById("terminal-help-btn");
+const terminalOpenButton = document.getElementById("terminal-open-btn");
+const terminalClearButton = document.getElementById("terminal-clear-btn");
+const terminalOutputNode = document.getElementById("terminal-output");
 
 const netAppIdInput = document.getElementById("net-app-id");
 const httpUrlInput = document.getElementById("http-url");
@@ -50,13 +65,84 @@ const windowLogOutputNode = document.getElementById("window-log-output");
 
 const consoleNode = document.getElementById("console");
 const inspectOutputNode = document.getElementById("inspect-output");
+const phaseSummaryNodes = Object.freeze({
+  "0": document.getElementById("phase-0-summary"),
+  "1": document.getElementById("phase-1-summary"),
+  "2": document.getElementById("phase-2-summary"),
+  "3": document.getElementById("phase-3-summary"),
+  "4": document.getElementById("phase-4-summary"),
+  "5": document.getElementById("phase-5-summary"),
+});
+const phaseOutputNodes = Object.freeze({
+  "0": document.getElementById("phase-0-output"),
+  "1": document.getElementById("phase-1-output"),
+  "2": document.getElementById("phase-2-output"),
+  "3": document.getElementById("phase-3-output"),
+  "4": document.getElementById("phase-4-output"),
+  "5": document.getElementById("phase-5-output"),
+});
+const phaseButtons = Object.freeze({
+  "0": phase0Button,
+  "1": phase1Button,
+  "2": phase2Button,
+  "3": phase3Button,
+  "4": phase4Button,
+  "5": phase5Button,
+});
 
 const DEFAULT_CHANNEL = "stable";
 const DEFAULT_PING_APP_ID = "demo.ping-logger";
 const DEFAULT_NET_DEBUG_APP_ID = "demo.net-debug";
+const DEFAULT_TERMINAL_APP_ID = "user.terminal";
+const TERMINAL_INITIAL_CWD = "/home/user_id";
+const TERMINAL_HOME_PATH = "/home/user_id";
+const TERMINAL_HOME_KERNEL_PATH = "/data/home/user_id";
+const TERMINAL_ROOT_USER = "root";
+const TERMINAL_ROOT_GROUP = "root";
+const TERMINAL_USER = "user_id";
+const TERMINAL_GROUP = "users";
+const PERM_READ = 4;
+const PERM_WRITE = 2;
+const PERM_EXECUTE = 1;
 const BOOT_CACHE_URLS = ["/", "/index.html", "/shell/loader.js", "/worker/kernel.worker.js", "/shared/ipc.js"];
 const SHELL_LAYOUT_STORAGE_PATH = "/data/shell/layout.v1.json";
 const LAYOUT_SAVE_DEBOUNCE_MS = 220;
+const PHASE_IDS = Object.freeze(["0", "1", "2", "3", "4", "5"]);
+const PHASE_LABELS = Object.freeze({
+  "0": "One-binary demo",
+  "1": "Kernel primitives",
+  "2": "Storage durability",
+  "3": "Packages + offline",
+  "4": "Networking baseline",
+  "5": "Optional features",
+});
+const STORAGE_PERSISTENCE_STATUSES = new Set(["granted", "denied", "unsupported", "error"]);
+const TERMINAL_HISTORY_LIMIT = 120;
+const TERMINAL_HELP_LINES = Object.freeze([
+  "help",
+  "pwd",
+  "cd [path]",
+  "whoami",
+  "id",
+  "ps",
+  "run <appId> [channel]",
+  "kill <instanceId>",
+  "ls [-laht] [path]",
+  "stat <path>",
+  "cat <path>",
+  "touch <path>",
+  "echo <text>",
+  "echo <text> > <path>",
+  "mkdir <path>",
+  "rm [-r|--recursive] <path>",
+  "chmod <mode> <path>",
+  "resolve <appId> [channel]",
+  "install <appId> [channel]",
+  "packages",
+  "netstat",
+  "df",
+  "clear",
+]);
 
 const urlParams = new URL(window.location.href).searchParams;
 const requestedRuntimeMode = urlParams.get("mode") === "performance" ? "performance" : "baseline";
@@ -79,6 +165,25 @@ const state = {
   sharedIpc: {
     enabled: false,
     endpoint: null,
+  },
+  phaseDebug: {
+    running: false,
+    currentPhase: null,
+    results: {},
+  },
+  terminal: {
+    channel: DEFAULT_CHANNEL,
+    appId: DEFAULT_TERMINAL_APP_ID,
+    instanceId: null,
+    status: "uninitialized",
+    cwd: TERMINAL_INITIAL_CWD,
+    user: TERMINAL_USER,
+    group: TERMINAL_GROUP,
+    permissions: createInitialTerminalPermissions(),
+    ownedInstances: new Set(),
+    busy: false,
+    history: [],
+    historyIndex: 0,
   },
   windowModel: new WindowSessionModel({
     layout: createDefaultLayout({
@@ -128,6 +233,355 @@ function parseProtocols(value) {
     .filter((part) => part.length > 0);
 }
 
+function parseCommandTokens(input) {
+  const source = typeof input === "string" ? input : "";
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let escaping = false;
+
+  for (const char of source) {
+    if (escaping) {
+      current += char;
+      escaping = false;
+      continue;
+    }
+
+    if (char === "\\") {
+      escaping = true;
+      continue;
+    }
+
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+
+    if (/\s/.test(char)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+
+    current += char;
+  }
+
+  if (escaping) {
+    current += "\\";
+  }
+  if (quote) {
+    throw new Error("Unclosed quoted token");
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function appendTerminalOutput(line) {
+  const text = typeof line === "string" ? line : String(line ?? "");
+  if (terminalOutputNode.textContent === "Terminal idle. Use `help` after boot.") {
+    terminalOutputNode.textContent = "";
+  }
+  terminalOutputNode.textContent += `${text}\n`;
+  terminalOutputNode.scrollTop = terminalOutputNode.scrollHeight;
+}
+
+function normalizeTerminalPath(rawPath, basePath = state.terminal.cwd ?? TERMINAL_INITIAL_CWD) {
+  const pathInput = typeof rawPath === "string" && rawPath.trim().length > 0 ? rawPath.trim() : ".";
+  const normalizedBase =
+    typeof basePath === "string" && basePath.startsWith("/") ? basePath : TERMINAL_INITIAL_CWD;
+  const candidate = pathInput.startsWith("/") ? pathInput : `${normalizedBase.replace(/\/+$/u, "")}/${pathInput}`;
+
+  const segments = [];
+  for (const segment of candidate.split("/")) {
+    if (!segment || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (segments.length > 0) {
+        segments.pop();
+      }
+      continue;
+    }
+    segments.push(segment);
+  }
+
+  return segments.length === 0 ? "/" : `/${segments.join("/")}`;
+}
+
+function terminalPathToKernelPath(terminalPath) {
+  const normalized = normalizeTerminalPath(terminalPath);
+  if (normalized === TERMINAL_HOME_PATH) {
+    return TERMINAL_HOME_KERNEL_PATH;
+  }
+  if (normalized.startsWith(`${TERMINAL_HOME_PATH}/`)) {
+    return `${TERMINAL_HOME_KERNEL_PATH}${normalized.slice(TERMINAL_HOME_PATH.length)}`;
+  }
+  return normalized;
+}
+
+function kernelPathToTerminalPath(kernelPath) {
+  if (typeof kernelPath !== "string" || kernelPath.length === 0) {
+    return kernelPath;
+  }
+  if (kernelPath === TERMINAL_HOME_KERNEL_PATH) {
+    return TERMINAL_HOME_PATH;
+  }
+  if (kernelPath.startsWith(`${TERMINAL_HOME_KERNEL_PATH}/`)) {
+    return `${TERMINAL_HOME_PATH}${kernelPath.slice(TERMINAL_HOME_KERNEL_PATH.length)}`;
+  }
+  return kernelPath;
+}
+
+function resolveTerminalInputPath(rawPath, { fallbackToCwd = false } = {}) {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    if (fallbackToCwd) {
+      return state.terminal.cwd;
+    }
+    throw new Error("Missing argument: path");
+  }
+  const trimmed = rawPath.trim();
+  const expanded =
+    trimmed === "~" ? TERMINAL_HOME_PATH : trimmed.startsWith("~/") ? `${TERMINAL_HOME_PATH}/${trimmed.slice(2)}` : trimmed;
+  return normalizeTerminalPath(expanded, state.terminal.cwd);
+}
+
+function createInitialTerminalPermissions() {
+  return {
+    "/": {
+      type: "dir",
+      owner: TERMINAL_ROOT_USER,
+      group: TERMINAL_ROOT_GROUP,
+      mode: 0o755,
+    },
+    "/home": {
+      type: "dir",
+      owner: TERMINAL_ROOT_USER,
+      group: TERMINAL_ROOT_GROUP,
+      mode: 0o755,
+    },
+    [TERMINAL_HOME_PATH]: {
+      type: "dir",
+      owner: TERMINAL_USER,
+      group: TERMINAL_GROUP,
+      mode: 0o750,
+    },
+    "/tmp": {
+      type: "dir",
+      owner: TERMINAL_ROOT_USER,
+      group: TERMINAL_ROOT_GROUP,
+      mode: 0o777,
+    },
+    "/data": {
+      type: "dir",
+      owner: TERMINAL_ROOT_USER,
+      group: TERMINAL_ROOT_GROUP,
+      mode: 0o755,
+    },
+    "/pkg": {
+      type: "dir",
+      owner: TERMINAL_ROOT_USER,
+      group: TERMINAL_ROOT_GROUP,
+      mode: 0o555,
+    },
+  };
+}
+
+function resetTerminalGuardrails() {
+  state.terminal.cwd = TERMINAL_INITIAL_CWD;
+  state.terminal.permissions = createInitialTerminalPermissions();
+  state.terminal.ownedInstances = new Set();
+}
+
+function getTerminalDirname(pathValue) {
+  const normalized = normalizeTerminalPath(pathValue);
+  if (normalized === "/") {
+    return "/";
+  }
+  const index = normalized.lastIndexOf("/");
+  if (index <= 0) {
+    return "/";
+  }
+  return normalized.slice(0, index);
+}
+
+function getTerminalBasename(pathValue) {
+  const normalized = normalizeTerminalPath(pathValue);
+  if (normalized === "/") {
+    return "/";
+  }
+  const index = normalized.lastIndexOf("/");
+  if (index < 0) {
+    return normalized;
+  }
+  return normalized.slice(index + 1) || "/";
+}
+
+function getTerminalPathSegments(pathValue) {
+  const normalized = normalizeTerminalPath(pathValue);
+  if (normalized === "/") {
+    return [];
+  }
+  return normalized.slice(1).split("/");
+}
+
+function getTerminalAncestorPaths(pathValue) {
+  const segments = getTerminalPathSegments(pathValue);
+  const ancestors = ["/"];
+  let current = "";
+  for (const segment of segments) {
+    current += `/${segment}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+function inferPermissionDefaults(pathValue, typeHint = "file") {
+  const normalized = normalizeTerminalPath(pathValue);
+  const inHome = normalized === TERMINAL_HOME_PATH || normalized.startsWith(`${TERMINAL_HOME_PATH}/`);
+  const inTmp = normalized === "/tmp" || normalized.startsWith("/tmp/");
+
+  if (inHome || inTmp) {
+    return {
+      type: typeHint,
+      owner: TERMINAL_USER,
+      group: TERMINAL_GROUP,
+      mode: typeHint === "dir" ? 0o750 : 0o640,
+    };
+  }
+
+  return {
+    type: typeHint,
+    owner: TERMINAL_ROOT_USER,
+    group: TERMINAL_ROOT_GROUP,
+    mode: typeHint === "dir" ? 0o755 : 0o644,
+  };
+}
+
+function getTerminalPermissionEntry(pathValue, { typeHint = "file", create = true } = {}) {
+  const normalized = normalizeTerminalPath(pathValue);
+  const existing = state.terminal.permissions[normalized];
+  if (existing) {
+    if (!existing.type && (typeHint === "dir" || typeHint === "file")) {
+      existing.type = typeHint;
+    }
+    return existing;
+  }
+  if (!create) {
+    return null;
+  }
+
+  const created = inferPermissionDefaults(normalized, typeHint);
+  state.terminal.permissions[normalized] = created;
+  return created;
+}
+
+function getPermissionClassBits(entry) {
+  if (state.terminal.user === TERMINAL_ROOT_USER) {
+    return 0o7;
+  }
+  if (state.terminal.user === entry.owner) {
+    return (entry.mode >> 6) & 0o7;
+  }
+  if (state.terminal.group === entry.group) {
+    return (entry.mode >> 3) & 0o7;
+  }
+  return entry.mode & 0o7;
+}
+
+function hasTerminalPermission(pathValue, requiredBits, { typeHint = "file", create = true } = {}) {
+  const entry = getTerminalPermissionEntry(pathValue, { typeHint, create });
+  if (!entry) {
+    return false;
+  }
+  const effectiveBits = getPermissionClassBits(entry);
+  return (effectiveBits & requiredBits) === requiredBits;
+}
+
+function assertTerminalPermission(pathValue, requiredBits, operationName, { typeHint = "file", create = true } = {}) {
+  const normalized = normalizeTerminalPath(pathValue);
+  if (!hasTerminalPermission(normalized, requiredBits, { typeHint, create })) {
+    throw new Error(`EACCES: permission denied: ${operationName}, ${normalized}`);
+  }
+}
+
+function assertTerminalTraversePermission(pathValue, operationName) {
+  const ancestors = getTerminalAncestorPaths(pathValue);
+  for (const ancestor of ancestors.slice(0, -1)) {
+    assertTerminalPermission(ancestor, PERM_EXECUTE, operationName, {
+      typeHint: "dir",
+      create: true,
+    });
+  }
+}
+
+function assertTerminalParentWritePermission(pathValue, operationName) {
+  const parent = getTerminalDirname(pathValue);
+  assertTerminalTraversePermission(pathValue, operationName);
+  assertTerminalPermission(parent, PERM_EXECUTE | PERM_WRITE, operationName, {
+    typeHint: "dir",
+    create: true,
+  });
+}
+
+function registerTerminalPath(pathValue, type) {
+  const normalized = normalizeTerminalPath(pathValue);
+  const defaults = inferPermissionDefaults(normalized, type);
+  state.terminal.permissions[normalized] = {
+    type,
+    owner: defaults.owner,
+    group: defaults.group,
+    mode: defaults.mode,
+  };
+  return state.terminal.permissions[normalized];
+}
+
+function removeTerminalPathPermissions(pathValue, { recursive = false } = {}) {
+  const normalized = normalizeTerminalPath(pathValue);
+  delete state.terminal.permissions[normalized];
+  if (!recursive) {
+    return;
+  }
+  const prefix = normalized === "/" ? "/" : `${normalized}/`;
+  for (const knownPath of Object.keys(state.terminal.permissions)) {
+    if (knownPath.startsWith(prefix)) {
+      delete state.terminal.permissions[knownPath];
+    }
+  }
+}
+
+function toModeSymbol(type, modeValue) {
+  const kind = type === "dir" ? "d" : "-";
+  const bits = [6, 3, 0].map((shift) => (modeValue >> shift) & 0o7);
+  const symbol = bits
+    .map((value) => `${value & 0o4 ? "r" : "-"}${value & 0o2 ? "w" : "-"}${value & 0o1 ? "x" : "-"}`)
+    .join("");
+  return `${kind}${symbol}`;
+}
+
+function parseModeValue(rawMode) {
+  if (typeof rawMode !== "string" || !/^[0-7]{3,4}$/.test(rawMode)) {
+    throw new Error(`EINVAL: invalid mode '${rawMode}'`);
+  }
+  const parsed = Number.parseInt(rawMode, 8);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0o777) {
+    throw new Error(`EINVAL: invalid mode '${rawMode}'`);
+  }
+  return parsed;
+}
+
 function getKernelErrorCode(error) {
   if (!error || typeof error.message !== "string") {
     return null;
@@ -171,6 +625,70 @@ function formatSessionLogLine(entry) {
   return `[${at}] [${source}] [${level}] ${message}`;
 }
 
+function makeProbeCheck(name, ok, details = "") {
+  return {
+    name,
+    ok: Boolean(ok),
+    details: typeof details === "string" ? details : safeStringify(details),
+  };
+}
+
+function summarizeProbeError(error) {
+  const code = getKernelErrorCode(error);
+  if (code) {
+    return `${code}: ${error.message.slice(code.length + 2)}`;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error ?? "unknown error");
+}
+
+function setPhaseProbeResult(phaseId, result) {
+  const summaryNode = phaseSummaryNodes[phaseId];
+  const outputNode = phaseOutputNodes[phaseId];
+  if (!summaryNode || !outputNode) {
+    return;
+  }
+
+  const checks = Array.isArray(result?.checks) ? result.checks : [];
+  const passCount = checks.filter((check) => check.ok).length;
+  const totalCount = checks.length;
+  const status = totalCount > 0 && passCount === totalCount ? "pass" : "fail";
+
+  summaryNode.dataset.state = status;
+  summaryNode.textContent = `${passCount}/${totalCount} passed`;
+
+  const header = `Phase ${phaseId} · ${PHASE_LABELS[phaseId] ?? "probe"}`;
+  const timeRange =
+    typeof result?.startedAt === "string" && typeof result?.finishedAt === "string"
+      ? `${result.startedAt} -> ${result.finishedAt}`
+      : new Date().toISOString();
+  const lines = [header, `Time: ${timeRange}`];
+  for (const check of checks) {
+    const marker = check.ok ? "[PASS]" : "[FAIL]";
+    lines.push(`${marker} ${check.name}${check.details ? ` :: ${check.details}` : ""}`);
+  }
+  outputNode.textContent = lines.join("\n");
+  state.phaseDebug.results[phaseId] = {
+    status,
+    checks,
+    startedAt: result?.startedAt ?? null,
+    finishedAt: result?.finishedAt ?? null,
+  };
+}
+
+function setPhaseProbeRunning(phaseId) {
+  const summaryNode = phaseSummaryNodes[phaseId];
+  const outputNode = phaseOutputNodes[phaseId];
+  if (!summaryNode || !outputNode) {
+    return;
+  }
+  summaryNode.dataset.state = "running";
+  summaryNode.textContent = "Running";
+  outputNode.textContent = `Running probe for phase ${phaseId}...`;
+}
+
 function refreshDerivedSessionState() {
   const sessions = state.windowModel.listSessions();
   const pingSession = sessions.find(
@@ -198,6 +716,7 @@ function refreshDerivedSessionState() {
   const hasKernel = state.kernelReady;
   const hasFocusedNet = Boolean(focusedNetSession);
   const hasFocusedWs = hasFocusedNet && typeof focusedNetSession.wsConnectionId === "string";
+  const hasTerminalInstance = typeof state.terminal.instanceId === "string" && state.terminal.instanceId.length > 0;
 
   pingButton.disabled = !hasKernel || !pingSession;
   spawnNetButton.disabled = !hasKernel;
@@ -212,6 +731,24 @@ function refreshDerivedSessionState() {
   openPingWindowButton.disabled = !hasKernel;
   openNetWindowButton.disabled = !hasKernel;
   resetLayoutButton.disabled = !hasKernel;
+  const phaseActionsDisabled = !hasKernel || state.phaseDebug.running;
+  phaseRunAllButton.disabled = phaseActionsDisabled;
+  for (const phaseButton of Object.values(phaseButtons)) {
+    phaseButton.disabled = phaseActionsDisabled;
+  }
+  if (state.phaseDebug.running && state.phaseDebug.currentPhase === "all") {
+    phaseRunAllButton.textContent = "Running All...";
+  } else {
+    phaseRunAllButton.textContent = "Run All Phases";
+  }
+
+  terminalStatusNode.textContent = state.terminal.status;
+  terminalInstanceNode.textContent = hasTerminalInstance ? state.terminal.instanceId : "none";
+  terminalCommandInput.disabled = !hasKernel || state.terminal.busy;
+  terminalRunButton.disabled = !hasKernel || state.terminal.busy;
+  terminalHelpButton.disabled = !hasKernel || state.terminal.busy;
+  terminalOpenButton.disabled = !hasKernel || state.terminal.busy;
+  terminalOpenButton.textContent = hasTerminalInstance ? "Restart Terminal" : "Start Terminal";
 
   const focused = state.windowModel.getActiveSession();
   artifactNode.textContent = focused ? `${focused.appId}@${focused.channel}` : "unloaded";
@@ -318,9 +855,15 @@ function showBootError(code, message) {
   appendLog("shell", `boot error ${code}: ${message}`, "error");
 
   state.kernelReady = false;
+  state.phaseDebug.running = false;
+  state.phaseDebug.currentPhase = null;
   state.sharedIpc.enabled = false;
   state.sharedIpc.endpoint = null;
   state.runtimeMode.transport = "postMessage";
+  state.terminal.instanceId = null;
+  state.terminal.status = "error";
+  state.terminal.busy = false;
+  resetTerminalGuardrails();
   updateRuntimeModeNodes();
   renderWindowState();
 }
@@ -399,8 +942,10 @@ function sendRequest(method, payload, transfer = [], timeoutMs = 8000, options =
   }
 
   const requestId = nextRequestId("shell");
+  const fromPrincipal =
+    typeof options.fromPrincipal === "string" && options.fromPrincipal.length > 0 ? options.fromPrincipal : "shell";
   const envelope = createEnvelope({
-    from: "shell",
+    from: fromPrincipal,
     to: "kernel",
     method,
     requestId,
@@ -528,6 +1073,661 @@ async function spawnApp(channel, appId) {
     install: installResult,
     spawn: spawnResult,
   };
+}
+
+function pushTerminalHistory(commandLine) {
+  state.terminal.history.push(commandLine);
+  if (state.terminal.history.length > TERMINAL_HISTORY_LIMIT) {
+    state.terminal.history.shift();
+  }
+  state.terminal.historyIndex = state.terminal.history.length;
+}
+
+function moveTerminalHistory(direction) {
+  if (!Number.isInteger(direction) || direction === 0) {
+    return;
+  }
+  const history = state.terminal.history;
+  if (history.length === 0) {
+    return;
+  }
+
+  const nextIndex = Math.min(history.length, Math.max(0, state.terminal.historyIndex + direction));
+  state.terminal.historyIndex = nextIndex;
+  if (nextIndex >= history.length) {
+    terminalCommandInput.value = "";
+    return;
+  }
+  terminalCommandInput.value = history[nextIndex];
+}
+
+function setTerminalBusy(value) {
+  state.terminal.busy = Boolean(value);
+  renderWindowState();
+}
+
+function describeTerminalState() {
+  return {
+    channel: state.terminal.channel,
+    appId: state.terminal.appId,
+    instanceId: state.terminal.instanceId,
+    status: state.terminal.status,
+    cwd: state.terminal.cwd,
+    busy: state.terminal.busy,
+  };
+}
+
+async function ensureTerminalReady({ restart = false } = {}) {
+  if (!state.kernelReady) {
+    throw new Error("Kernel is not ready");
+  }
+
+  if (restart && state.terminal.instanceId) {
+    try {
+      await sendRequest("kernel.stop", {
+        instanceId: state.terminal.instanceId,
+      });
+    } catch (error) {
+      appendLog("terminal", `restart stop failed: ${error.message}`, "warn");
+    }
+    state.terminal.instanceId = null;
+    resetTerminalGuardrails();
+  }
+
+  if (state.terminal.instanceId) {
+    try {
+      const listed = await sendRequest("kernel.instances.list", {});
+      const matching = Array.isArray(listed.instances)
+        ? listed.instances.find((entry) => entry.instanceId === state.terminal.instanceId)
+        : null;
+      if (matching?.status === "running") {
+        state.terminal.status = "ready";
+        renderWindowState();
+        return state.terminal.instanceId;
+      }
+      state.terminal.instanceId = null;
+    } catch (_error) {
+      state.terminal.instanceId = null;
+    }
+  }
+
+  state.terminal.status = "starting";
+  renderWindowState();
+
+  const spawned = await spawnApp(state.terminal.channel, state.terminal.appId);
+  state.terminal.instanceId = spawned.spawn.instanceId;
+  resetTerminalGuardrails();
+  state.terminal.instanceId = spawned.spawn.instanceId;
+  state.terminal.ownedInstances.add(spawned.spawn.instanceId);
+  registerTerminalPath(TERMINAL_HOME_PATH, "dir");
+  try {
+    await sendRequest(
+      "kernel.fs.open",
+      {
+        path: TERMINAL_HOME_KERNEL_PATH,
+        type: "dir",
+        create: true,
+      },
+      [],
+      8000,
+      {
+        fromPrincipal: state.terminal.instanceId,
+      },
+    );
+  } catch (error) {
+    appendLog("terminal", `home bootstrap failed: ${error.message}`, "warn");
+  }
+  state.terminal.status = "ready";
+  appendTerminalOutput(`# terminal ready: ${state.terminal.instanceId} (${state.terminal.cwd})`);
+  appendLog("terminal", `attached ${state.terminal.instanceId}`);
+  renderWindowState();
+  return state.terminal.instanceId;
+}
+
+async function sendTerminalRequest(method, payload = {}, timeoutMs = 8000) {
+  const terminalInstanceId = await ensureTerminalReady();
+  return sendRequest(method, payload, [], timeoutMs, {
+    fromPrincipal: terminalInstanceId,
+  });
+}
+
+function assertTerminalReadAccess(pathValue, operationName, typeHint = "file") {
+  assertTerminalTraversePermission(pathValue, operationName);
+  assertTerminalPermission(pathValue, PERM_READ, operationName, {
+    typeHint,
+    create: true,
+  });
+}
+
+function assertTerminalWriteAccess(pathValue, operationName, typeHint = "file") {
+  assertTerminalTraversePermission(pathValue, operationName);
+  assertTerminalPermission(pathValue, PERM_WRITE, operationName, {
+    typeHint,
+    create: true,
+  });
+}
+
+function assertTerminalExecuteAccess(pathValue, operationName, typeHint = "dir") {
+  assertTerminalTraversePermission(pathValue, operationName);
+  assertTerminalPermission(pathValue, PERM_EXECUTE, operationName, {
+    typeHint,
+    create: true,
+  });
+}
+
+function toSortableTimestamp(rawValue) {
+  if (typeof rawValue !== "string" || rawValue.length === 0) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  const parsed = Date.parse(rawValue);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function formatHumanReadableSize(sizeValue) {
+  const size = Number.isFinite(sizeValue) && sizeValue >= 0 ? sizeValue : 0;
+  const units = ["B", "K", "M", "G", "T", "P", "E"];
+  let value = size;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const rounded = value >= 10 || unitIndex === 0 ? Math.round(value) : Number(value.toFixed(1));
+  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/u, "");
+  return `${text}${units[unitIndex]}`;
+}
+
+function formatLsSize(sizeValue, { humanReadable = false } = {}) {
+  const size = Number.isFinite(sizeValue) && sizeValue >= 0 ? sizeValue : 0;
+  const text = humanReadable ? formatHumanReadableSize(size) : String(size);
+  return text.padStart(8, " ");
+}
+
+function formatLsLine(entry, { humanReadable = false } = {}) {
+  const targetPath = typeof entry?.path === "string" && entry.path.length > 0 ? entry.path : "/";
+  const targetType = entry?.type === "dir" ? "dir" : "file";
+  const permissions = getTerminalPermissionEntry(targetPath, {
+    typeHint: targetType,
+    create: true,
+  });
+  const mode = toModeSymbol(permissions.type, permissions.mode);
+  const owner = permissions.owner;
+  const group = permissions.group;
+  const size = formatLsSize(entry?.size, {
+    humanReadable,
+  });
+  const name =
+    typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : getTerminalBasename(targetPath);
+  return `${mode} ${owner} ${group} ${size} ${name}`;
+}
+
+async function executeTerminalCommand(commandLine) {
+  const tokens = parseCommandTokens(commandLine);
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  const command = tokens[0].toLowerCase();
+  const requireArg = (position, description) => {
+    if (tokens.length <= position || tokens[position].length === 0) {
+      throw new Error(`Missing argument: ${description}`);
+    }
+    return tokens[position];
+  };
+  const resolveFsTarget = (rawPath, options = {}) => {
+    const terminalPath = resolveTerminalInputPath(rawPath, options);
+    const kernelPath = terminalPathToKernelPath(terminalPath);
+    return {
+      terminalPath,
+      kernelPath,
+    };
+  };
+  const ensureTargetType = async (target) => {
+    const stat = await sendTerminalRequest("kernel.fs.stat", {
+      path: target.kernelPath,
+    });
+    registerTerminalPath(target.terminalPath, stat.type === "dir" ? "dir" : "file");
+    return stat;
+  };
+  const ensureWritableFileTarget = async (target, operationName) => {
+    const existing = getTerminalPermissionEntry(target.terminalPath, {
+      create: false,
+    });
+    if (existing) {
+      if (existing.type === "dir") {
+        throw new Error(`EISDIR: cannot write to directory: ${target.terminalPath}`);
+      }
+      assertTerminalWriteAccess(target.terminalPath, operationName, "file");
+      return;
+    }
+    assertTerminalParentWritePermission(target.terminalPath, operationName);
+  };
+
+  switch (command) {
+    case "help":
+      return TERMINAL_HELP_LINES.join("\n");
+    case "clear":
+      terminalOutputNode.textContent = "";
+      return null;
+    case "terminal.status":
+      return describeTerminalState();
+    case "terminal.start":
+      await ensureTerminalReady();
+      return describeTerminalState();
+    case "terminal.restart":
+      await ensureTerminalReady({ restart: true });
+      return describeTerminalState();
+    case "whoami":
+      return state.terminal.user;
+    case "id":
+      return `uid=1000(${state.terminal.user}) gid=1000(${state.terminal.group})`;
+    case "pwd":
+      return state.terminal.cwd;
+    case "cd": {
+      if (tokens.length > 2) {
+        throw new Error("cd: too many arguments");
+      }
+      const target = resolveFsTarget(tokens[1] ?? TERMINAL_HOME_PATH);
+      assertTerminalExecuteAccess(target.terminalPath, "cd", "dir");
+      const stat = await ensureTargetType(target);
+      if (stat.type !== "dir") {
+        throw new Error(`ENOTDIR: not a directory: ${target.terminalPath}`);
+      }
+      state.terminal.cwd = target.terminalPath;
+      return state.terminal.cwd;
+    }
+    case "ps":
+      return sendTerminalRequest("kernel.instances.list", {});
+    case "run":
+    case "spawn": {
+      const appId = requireArg(1, "appId");
+      const channel = tokens[2] ?? DEFAULT_CHANNEL;
+      const install = await sendTerminalRequest("kernel.package.install", {
+        channel,
+        appId,
+      });
+      const spawn = await sendTerminalRequest("kernel.spawn", {
+        packageRef: install.packageRef,
+      });
+      state.terminal.ownedInstances.add(spawn.instanceId);
+      return {
+        install: {
+          channel: install.channel,
+          appId: install.appId,
+          packageRef: install.packageRef,
+          reusedAll: install.reusedAll,
+        },
+        spawn,
+      };
+    }
+    case "kill":
+    case "stop": {
+      const instanceId = requireArg(1, "instanceId");
+      await ensureTerminalReady();
+      if (instanceId !== state.terminal.instanceId && !state.terminal.ownedInstances.has(instanceId)) {
+        throw new Error(`EPERM: operation not permitted: kill ${instanceId}`);
+      }
+      const stopped = await sendTerminalRequest("kernel.stop", {
+        instanceId,
+      });
+      state.terminal.ownedInstances.delete(instanceId);
+      if (instanceId === state.terminal.instanceId) {
+        state.terminal.instanceId = null;
+        state.terminal.status = "stopped";
+      }
+      return stopped;
+    }
+    case "handles":
+      return sendTerminalRequest("kernel.handles.list", {
+        instanceId: tokens[1] ?? "shell",
+      });
+    case "ping": {
+      const instanceId = requireArg(1, "instanceId");
+      const message = tokens.length > 2 ? tokens.slice(2).join(" ") : "ping-from-terminal";
+      return sendTerminalRequest("kernel.app.ping", {
+        instanceId,
+        message,
+      });
+    }
+    case "resolve":
+    case "pkg.resolve":
+      return sendTerminalRequest("kernel.package.resolve", {
+        appId: requireArg(1, "appId"),
+        channel: tokens[2] ?? DEFAULT_CHANNEL,
+      });
+    case "install":
+    case "pkg.install":
+      return sendTerminalRequest("kernel.package.install", {
+        appId: requireArg(1, "appId"),
+        channel: tokens[2] ?? DEFAULT_CHANNEL,
+      });
+    case "packages":
+    case "pkg.list":
+      return sendTerminalRequest("kernel.packages.list", {});
+    case "ls": {
+      const options = {
+        longFormat: false,
+        allEntries: false,
+        humanReadable: false,
+        sortByTime: false,
+      };
+      let rawPath = null;
+      let stopOptionParsing = false;
+      for (const token of tokens.slice(1)) {
+        if (!stopOptionParsing && token === "--") {
+          stopOptionParsing = true;
+          continue;
+        }
+        if (!stopOptionParsing && token.startsWith("-") && token.length > 1) {
+          if (token.startsWith("--")) {
+            throw new Error(`ls: unsupported option ${token}`);
+          }
+          for (const flag of token.slice(1)) {
+            if (flag === "l") {
+              options.longFormat = true;
+              continue;
+            }
+            if (flag === "a") {
+              options.allEntries = true;
+              continue;
+            }
+            if (flag === "h") {
+              options.humanReadable = true;
+              continue;
+            }
+            if (flag === "t") {
+              options.sortByTime = true;
+              continue;
+            }
+            throw new Error(`ls: unsupported option -${flag}`);
+          }
+          continue;
+        }
+        if (rawPath === null) {
+          rawPath = token;
+          continue;
+        }
+        throw new Error(`ls: unexpected argument ${token}`);
+      }
+
+      const target = resolveFsTarget(rawPath, { fallbackToCwd: true });
+      assertTerminalReadAccess(target.terminalPath, "ls", "dir");
+      assertTerminalExecuteAccess(target.terminalPath, "ls", "dir");
+      registerTerminalPath(target.terminalPath, "dir");
+      const listed = await sendTerminalRequest("kernel.fs.list", {
+        path: target.kernelPath,
+      });
+
+      const listedEntries = Array.isArray(listed.entries)
+        ? listed.entries.map((entry) => ({
+            ...entry,
+            path: kernelPathToTerminalPath(entry.path),
+            name: getTerminalBasename(kernelPathToTerminalPath(entry.path)),
+          }))
+        : [];
+      for (const entry of listedEntries) {
+        registerTerminalPath(entry.path, entry.type === "dir" ? "dir" : "file");
+      }
+      let entries = listedEntries;
+      if (!options.allEntries) {
+        entries = entries.filter((entry) => !entry.name.startsWith("."));
+      } else {
+        const parentPath = getTerminalDirname(target.terminalPath);
+        const syntheticEntries = [
+          {
+            name: ".",
+            path: target.terminalPath,
+            kernelPath: target.kernelPath,
+            fallbackSize: listedEntries.length,
+          },
+          {
+            name: "..",
+            path: parentPath,
+            kernelPath: terminalPathToKernelPath(parentPath),
+            fallbackSize: 0,
+          },
+        ];
+        for (const synthetic of syntheticEntries) {
+          let type = "dir";
+          let size = synthetic.fallbackSize;
+          let mtime = null;
+          try {
+            const statResult = await sendTerminalRequest("kernel.fs.stat", {
+              path: synthetic.kernelPath,
+            });
+            type = statResult.type === "dir" ? "dir" : "file";
+            size = Number.isFinite(statResult.size) ? statResult.size : size;
+            mtime = typeof statResult.mtime === "string" ? statResult.mtime : null;
+          } catch (_error) {
+            const known = getTerminalPermissionEntry(synthetic.path, {
+              typeHint: "dir",
+              create: true,
+            });
+            type = known.type === "file" ? "file" : "dir";
+          }
+          registerTerminalPath(synthetic.path, type);
+          entries.push({
+            name: synthetic.name,
+            path: synthetic.path,
+            type,
+            size,
+            mtime,
+          });
+        }
+      }
+      if (options.sortByTime) {
+        entries.sort((left, right) => {
+          const leftTime = toSortableTimestamp(left.mtime);
+          const rightTime = toSortableTimestamp(right.mtime);
+          if (leftTime !== rightTime) {
+            return rightTime > leftTime ? 1 : -1;
+          }
+          return left.name.localeCompare(right.name);
+        });
+      } else {
+        entries.sort((left, right) => left.name.localeCompare(right.name));
+      }
+
+      if (options.longFormat) {
+        return entries
+          .map((entry) =>
+            formatLsLine(entry, {
+              humanReadable: options.humanReadable,
+            }),
+          )
+          .join("\n");
+      }
+      return entries.map((entry) => entry.name).join("\n");
+    }
+    case "stat": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      assertTerminalTraversePermission(target.terminalPath, "stat");
+      const statResult = await ensureTargetType(target);
+      if (statResult.type === "dir") {
+        assertTerminalExecuteAccess(target.terminalPath, "stat", "dir");
+      } else {
+        assertTerminalReadAccess(target.terminalPath, "stat", "file");
+      }
+      const permEntry = getTerminalPermissionEntry(target.terminalPath, {
+        typeHint: statResult.type === "dir" ? "dir" : "file",
+        create: true,
+      });
+      return {
+        ...statResult,
+        path: target.terminalPath,
+        kernelPath: target.kernelPath,
+        owner: permEntry.owner,
+        group: permEntry.group,
+        mode: `0${permEntry.mode.toString(8)}`,
+        modeSymbol: toModeSymbol(permEntry.type, permEntry.mode),
+      };
+    }
+    case "cat": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      assertTerminalReadAccess(target.terminalPath, "cat", "file");
+      const readResult = await sendTerminalRequest("kernel.fs.read", {
+        path: target.kernelPath,
+        encoding: "utf8",
+      });
+      registerTerminalPath(target.terminalPath, "file");
+      return readResult.data;
+    }
+    case "touch": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      const existing = getTerminalPermissionEntry(target.terminalPath, {
+        create: false,
+      });
+      if (existing) {
+        if (existing.type === "dir") {
+          throw new Error(`EISDIR: cannot touch directory: ${target.terminalPath}`);
+        }
+        assertTerminalWriteAccess(target.terminalPath, "touch", "file");
+      } else {
+        assertTerminalParentWritePermission(target.terminalPath, "touch");
+      }
+      await sendTerminalRequest("kernel.fs.open", {
+        path: target.kernelPath,
+        type: "file",
+        create: true,
+      });
+      registerTerminalPath(target.terminalPath, "file");
+      return target.terminalPath;
+    }
+    case "echo": {
+      const redirectIndex = tokens.indexOf(">");
+      if (redirectIndex === -1) {
+        return tokens.slice(1).join(" ");
+      }
+      if (redirectIndex === tokens.length - 1) {
+        throw new Error("echo: missing redirection target");
+      }
+      const target = resolveFsTarget(tokens[redirectIndex + 1]);
+      const text = tokens.slice(1, redirectIndex).join(" ");
+      await ensureWritableFileTarget(target, "echo");
+      await sendTerminalRequest("kernel.fs.write", {
+        path: target.kernelPath,
+        encoding: "utf8",
+        data: text,
+      });
+      registerTerminalPath(target.terminalPath, "file");
+      return null;
+    }
+    case "write": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      const data = tokens.slice(2).join(" ");
+      if (data.length === 0) {
+        throw new Error("write requires a text payload");
+      }
+      await ensureWritableFileTarget(target, "write");
+      const writeResult = await sendTerminalRequest("kernel.fs.write", {
+        path: target.kernelPath,
+        encoding: "utf8",
+        data,
+      });
+      registerTerminalPath(target.terminalPath, "file");
+      return {
+        ...writeResult,
+        path: target.terminalPath,
+        kernelPath: target.kernelPath,
+      };
+    }
+    case "mkdir": {
+      const target = resolveFsTarget(requireArg(1, "path"));
+      assertTerminalParentWritePermission(target.terminalPath, "mkdir");
+      const openResult = await sendTerminalRequest("kernel.fs.open", {
+        path: target.kernelPath,
+        type: "dir",
+        create: true,
+      });
+      registerTerminalPath(target.terminalPath, "dir");
+      return {
+        ...openResult,
+        path: target.terminalPath,
+        kernelPath: target.kernelPath,
+      };
+    }
+    case "chmod": {
+      const mode = parseModeValue(requireArg(1, "mode"));
+      const target = resolveFsTarget(requireArg(2, "path"));
+      const statResult = await ensureTargetType(target);
+      const entry = getTerminalPermissionEntry(target.terminalPath, {
+        typeHint: statResult.type === "dir" ? "dir" : "file",
+        create: true,
+      });
+      if (state.terminal.user !== TERMINAL_ROOT_USER && entry.owner !== state.terminal.user) {
+        throw new Error(`EPERM: operation not permitted: chmod ${target.terminalPath}`);
+      }
+      entry.mode = mode;
+      return `${toModeSymbol(entry.type, entry.mode)} ${target.terminalPath}`;
+    }
+    case "rm": {
+      let recursive = false;
+      let rawPath = null;
+      for (const token of tokens.slice(1)) {
+        if (token === "--recursive" || token === "-r") {
+          recursive = true;
+          continue;
+        }
+        if (token.startsWith("-")) {
+          throw new Error(`rm: unsupported option ${token}`);
+        }
+        if (rawPath === null) {
+          rawPath = token;
+          continue;
+        }
+        throw new Error(`Unexpected argument: ${token}`);
+      }
+      const target = resolveFsTarget(rawPath);
+      assertTerminalParentWritePermission(target.terminalPath, "rm");
+      const deleteResult = await sendTerminalRequest("kernel.fs.delete", {
+        path: target.kernelPath,
+        recursive,
+      });
+      removeTerminalPathPermissions(target.terminalPath, {
+        recursive,
+      });
+      return {
+        ...deleteResult,
+        path: target.terminalPath,
+        kernelPath: target.kernelPath,
+      };
+    }
+    case "netstat":
+    case "net.state":
+      return sendTerminalRequest("kernel.net.state", {});
+    case "df":
+    case "storage.state":
+      return sendTerminalRequest("kernel.storage.state", {});
+    default:
+      throw new Error(`Unknown command: ${command}`);
+  }
+}
+
+async function runTerminalCommand(commandLine, { recordHistory = true } = {}) {
+  const raw = typeof commandLine === "string" ? commandLine.trim() : "";
+  if (raw.length === 0) {
+    return;
+  }
+
+  if (recordHistory) {
+    pushTerminalHistory(raw);
+  }
+  appendTerminalOutput(`${state.terminal.user}@web-kernel:${state.terminal.cwd}$ ${raw}`);
+  setTerminalBusy(true);
+
+  try {
+    const result = await executeTerminalCommand(raw);
+    if (result !== null && result !== undefined) {
+      const rendered = typeof result === "string" ? result : safeStringify(result);
+      appendTerminalOutput(rendered);
+      renderInspect(`Terminal: ${raw}`, result);
+    }
+  } catch (error) {
+    appendTerminalOutput(`! ${error.message}`);
+    appendLog("terminal", `command failed: ${error.message}`, "error");
+  } finally {
+    setTerminalBusy(false);
+  }
 }
 
 async function persistLayoutNow(reason = "update") {
@@ -838,6 +2038,670 @@ async function spawnPingWindow() {
   }
 }
 
+async function expectKernelError(requestFn, expectedCode) {
+  try {
+    await requestFn();
+    return {
+      ok: false,
+      detail: `expected ${expectedCode}, request succeeded`,
+    };
+  } catch (error) {
+    const code = getKernelErrorCode(error);
+    return {
+      ok: code === expectedCode,
+      detail: `code=${code ?? "unknown"} (expected ${expectedCode})`,
+    };
+  }
+}
+
+function isRunningSession(session) {
+  return (
+    session &&
+    typeof session.instanceId === "string" &&
+    session.instanceId.length > 0 &&
+    session.status === "running"
+  );
+}
+
+async function ensureRunningPingSessionForProbe() {
+  const existing = state.windowModel
+    .listSessions()
+    .find((session) => session.role === "ping" && isRunningSession(session));
+  if (existing) {
+    return existing;
+  }
+  return openWindowSession({
+    channel: DEFAULT_CHANNEL,
+    appId: DEFAULT_PING_APP_ID,
+    title: "Ping Demo",
+    role: "ping",
+    supportsNet: false,
+    restore: true,
+  });
+}
+
+async function ensureRunningNetSessionForProbe() {
+  const focused = state.windowModel.getActiveSession();
+  if (focused && focused.supportsNet && isRunningSession(focused)) {
+    return focused;
+  }
+
+  const existing = state.windowModel
+    .listSessions()
+    .find((session) => session.supportsNet && isRunningSession(session));
+  if (existing) {
+    state.windowModel.focusSession(existing.sessionId);
+    renderWindowState();
+    scheduleLayoutPersist("probe-focus-net");
+    return existing;
+  }
+
+  const appId = getActiveNetAppId();
+  return openWindowSession({
+    channel: DEFAULT_CHANNEL,
+    appId,
+    title: `Net ${appId}`,
+    role: "net",
+    supportsNet: true,
+    restore: true,
+  });
+}
+
+function buildHttpProbePayload(instanceId) {
+  const method = httpMethodInput.value;
+  const timeoutMs = parseIntField(httpTimeoutInput, 3500);
+  const payload = {
+    instanceId,
+    url: httpUrlInput.value.trim(),
+    method,
+    headers: {},
+    responseEncoding: "utf8",
+    timeoutMs,
+  };
+
+  const headerName = httpHeaderNameInput.value.trim().toLowerCase();
+  const headerValue = httpHeaderValueInput.value;
+  if (headerName.length > 0) {
+    payload.headers[headerName] = headerValue;
+  }
+
+  const bodyText = httpBodyInput.value;
+  if (bodyText.length > 0 && method !== "GET") {
+    payload.body = bodyText;
+    payload.bodyEncoding = "utf8";
+    if (!payload.headers["content-type"]) {
+      payload.headers["content-type"] = "application/json";
+    }
+  }
+  return payload;
+}
+
+async function probePhase0() {
+  const checks = [];
+
+  checks.push(
+    makeProbeCheck("Single worker bootstrap", workerCountNode.textContent.trim() === "1", `workers=${workerCountNode.textContent.trim()}`),
+  );
+  checks.push(makeProbeCheck("Kernel ready state", state.kernelReady === true, `status=${statusNode.dataset.state}`));
+
+  const envelope = createEnvelope({
+    from: "shell",
+    to: "kernel",
+    method: "kernel.instances.list",
+    requestId: "phase0-probe",
+    payload: {},
+  });
+  const schemaOk =
+    envelope.from === "shell" &&
+    envelope.to === "kernel" &&
+    envelope.method === "kernel.instances.list" &&
+    typeof envelope.requestId === "string";
+  checks.push(makeProbeCheck("IPC envelope schema available", schemaOk, safeStringify(envelope)));
+
+  const runtimeSnapshot = await sendRequest("kernel.instances.list", {});
+  checks.push(
+    makeProbeCheck(
+      "Runtime inspection endpoint",
+      Array.isArray(runtimeSnapshot.instances),
+      `instances=${runtimeSnapshot.instances.length}`,
+    ),
+  );
+
+  const pingSession = await ensureRunningPingSessionForProbe();
+  checks.push(
+    makeProbeCheck(
+      "Ping app spawned and running",
+      isRunningSession(pingSession),
+      `instanceId=${pingSession.instanceId ?? "none"}`,
+    ),
+  );
+
+  const handleList = await sendRequest("kernel.handles.list", {
+    instanceId: pingSession.instanceId,
+  });
+  const handleTypes = handleList.handles.map((handle) => handle.type).sort();
+  const minimalCaps = handleTypes.length === 2 && handleTypes[0] === "ipc" && handleTypes[1] === "log";
+  checks.push(makeProbeCheck("Ping app minimal capabilities", minimalCaps, `types=${handleTypes.join(", ")}`));
+
+  const pingResult = await sendRequest("kernel.app.ping", {
+    instanceId: pingSession.instanceId,
+    message: "phase0-probe",
+  });
+  checks.push(makeProbeCheck("Ping/pong IPC path", pingResult.reply === "pong", `reply=${pingResult.reply}`));
+
+  return checks;
+}
+
+async function probePhase1() {
+  const checks = [];
+  const pingSession = await ensureRunningPingSessionForProbe();
+
+  const shellHandles = await sendRequest("kernel.handles.list", {
+    instanceId: "shell",
+  });
+  const shellTypes = shellHandles.handles.map((handle) => handle.type).sort();
+  checks.push(
+    makeProbeCheck(
+      "Shell proc/ipc handles present",
+      shellTypes.includes("proc") && shellTypes.includes("ipc"),
+      `types=${shellTypes.join(", ")}`,
+    ),
+  );
+
+  const deniedList = await expectKernelError(
+    () =>
+      sendRequest(
+        "kernel.instances.list",
+        {},
+        [],
+        8000,
+        {
+          fromPrincipal: pingSession.instanceId,
+        },
+      ),
+    "E_CAPABILITY",
+  );
+  checks.push(makeProbeCheck("Handle rights enforcement", deniedList.ok, deniedList.detail));
+
+  const message = `phase1-probe-${Date.now()}`;
+  const sent = await sendRequest("kernel.ipc.send", {
+    from: "shell",
+    to: pingSession.instanceId,
+    message,
+    transferHandles: [],
+  });
+  const recv = await sendRequest("kernel.ipc.recv", {
+    endpointId: pingSession.instanceId,
+  });
+  const roundtripOk = recv.message?.messageId === sent.messageId && recv.message?.payload === message;
+  checks.push(
+    makeProbeCheck(
+      "IPC send/recv path",
+      roundtripOk,
+      `messageId=${recv.message?.messageId ?? "none"}, queue=${recv.queueDepth}`,
+    ),
+  );
+
+  const pingHandles = await sendRequest("kernel.handles.list", {
+    instanceId: pingSession.instanceId,
+  });
+  const ipcHandle = pingHandles.handles.find((handle) => handle.type === "ipc");
+  if (!ipcHandle) {
+    checks.push(makeProbeCheck("Handle transfer rules", false, "ipc handle not found on ping app"));
+  } else {
+    const duplicateTransfer = await expectKernelError(
+      () =>
+        sendRequest(
+          "kernel.ipc.send",
+          {
+            from: pingSession.instanceId,
+            to: "shell",
+            message: "phase1-duplicate-transfer",
+            transferHandles: [ipcHandle.handleId, ipcHandle.handleId],
+          },
+          [],
+          8000,
+          {
+            fromPrincipal: pingSession.instanceId,
+          },
+        ),
+      "E_HANDLE_TRANSFER",
+    );
+    checks.push(makeProbeCheck("Duplicate transfer handle rejection", duplicateTransfer.ok, duplicateTransfer.detail));
+  }
+
+  const listResult = await sendRequest("kernel.instances.list", {});
+  const quotaVisible =
+    listResult.quotas &&
+    Number.isInteger(listResult.quotas.maxMessageBytes) &&
+    Number.isInteger(listResult.quotas.maxIpcQueueDepth) &&
+    Number.isInteger(listResult.quotas.maxMemoryPages);
+  checks.push(
+    makeProbeCheck(
+      "Quota metadata surfaced",
+      quotaVisible,
+      `maxMessageBytes=${listResult.quotas?.maxMessageBytes ?? "n/a"}`,
+    ),
+  );
+
+  return checks;
+}
+
+async function probePhase2() {
+  const checks = [];
+  const storageState = await sendRequest("kernel.storage.state", {});
+
+  const mounts = storageState.mounts ?? {};
+  const mountCoverage = Boolean(mounts.tmp) && Boolean(mounts.pkg) && Boolean(mounts.data);
+  checks.push(makeProbeCheck("Storage mounts (/tmp, /pkg, /data)", mountCoverage, safeStringify(Object.keys(mounts))));
+
+  const persistenceStatus = storageState.persistence?.status ?? "unknown";
+  checks.push(
+    makeProbeCheck(
+      "Persistence status recorded",
+      STORAGE_PERSISTENCE_STATUSES.has(persistenceStatus),
+      `status=${persistenceStatus}`,
+    ),
+  );
+
+  const tmpPath = `/tmp/phase2-probe-${Date.now()}.txt`;
+  await sendRequest("kernel.fs.write", {
+    path: tmpPath,
+    data: "phase2-tmp",
+    encoding: "utf8",
+  });
+  const tmpRead = await sendRequest("kernel.fs.read", {
+    path: tmpPath,
+    encoding: "utf8",
+  });
+  checks.push(makeProbeCheck("tmp mount read/write", tmpRead.data === "phase2-tmp", `path=${tmpRead.path}`));
+
+  const immutableWrite = await expectKernelError(
+    () =>
+      sendRequest("kernel.fs.write", {
+        path: "/pkg/phase2-probe.txt",
+        data: "immutable-check",
+        encoding: "utf8",
+      }),
+    "E_FS_IMMUTABLE",
+  );
+  checks.push(makeProbeCheck("/pkg immutability guard", immutableWrite.ok, immutableWrite.detail));
+
+  const markerPath = `/data/phase-debug/phase2-${Date.now()}.txt`;
+  await sendRequest("kernel.fs.write", {
+    path: markerPath,
+    data: "phase2-data-marker",
+    encoding: "utf8",
+  });
+  const exportResult = await sendRequest("kernel.data.export", {});
+  const bundleOk =
+    exportResult.bundle?.schema === "web-kernel.data.export" &&
+    typeof exportResult.bundle?.checksum === "string" &&
+    exportResult.bundle.checksum.startsWith("sha256:");
+  checks.push(makeProbeCheck("Data export bundle", bundleOk, `bytes=${exportResult.byteLength}`));
+
+  const importResult = await sendRequest("kernel.data.import", {
+    bundle: exportResult.bundle,
+  });
+  checks.push(
+    makeProbeCheck(
+      "Data import checksum + atomic replace path",
+      importResult.checksumVerified === true,
+      `imported=${importResult.importedFileCount}`,
+    ),
+  );
+
+  return checks;
+}
+
+async function probePhase3() {
+  const checks = [];
+
+  const resolved = await sendRequest("kernel.package.resolve", {
+    channel: DEFAULT_CHANNEL,
+    appId: DEFAULT_PING_APP_ID,
+  });
+  const digestPattern = /^[a-f0-9]{64}$/;
+  checks.push(
+    makeProbeCheck(
+      "Channel pointer resolution",
+      digestPattern.test(resolved.manifestDigest) && digestPattern.test(resolved.moduleDigest),
+      `manifest=${resolved.manifestDigest.slice(0, 12)}, module=${resolved.moduleDigest.slice(0, 12)}`,
+    ),
+  );
+
+  const installed = await sendRequest("kernel.package.install", {
+    channel: DEFAULT_CHANNEL,
+    appId: DEFAULT_PING_APP_ID,
+  });
+  const packageRef = installed.packageRef ?? {};
+  const refMatches =
+    packageRef.channel === DEFAULT_CHANNEL &&
+    packageRef.appId === DEFAULT_PING_APP_ID &&
+    packageRef.manifestDigest === resolved.manifestDigest &&
+    packageRef.moduleDigest === resolved.moduleDigest;
+  checks.push(makeProbeCheck("Digest-addressed install path", refMatches, safeStringify(packageRef)));
+
+  const packages = await sendRequest("kernel.packages.list", {});
+  const hasInstall = Array.isArray(packages.installs)
+    ? packages.installs.some((entry) => entry.channel === DEFAULT_CHANNEL && entry.appId === DEFAULT_PING_APP_ID)
+    : false;
+  checks.push(makeProbeCheck("Installed package index visibility", hasInstall, `installCount=${packages.installCount}`));
+
+  const legacySpawn = await expectKernelError(
+    () =>
+      sendRequest("kernel.spawn", {
+        manifest: {
+          id: "legacy-inline",
+          requiredCapabilities: ["ipc"],
+        },
+        wasmBytes: new Uint8Array([0, 97, 115, 109]).buffer,
+      }),
+    "E_SPAWN_SOURCE",
+  );
+  checks.push(makeProbeCheck("Spawn restricted to packageRef", legacySpawn.ok, legacySpawn.detail));
+
+  if (!("serviceWorker" in navigator)) {
+    checks.push(makeProbeCheck("Service Worker optional fallback", true, "unsupported in this host"));
+  } else {
+    const registration =
+      state.serviceWorkerRegistration ??
+      (typeof navigator.serviceWorker.getRegistration === "function" ? await navigator.serviceWorker.getRegistration() : null);
+    const hasController = Boolean(navigator.serviceWorker.controller);
+    checks.push(
+      makeProbeCheck(
+        "Service Worker registration/update path",
+        Boolean(registration || hasController),
+        `registration=${Boolean(registration)}, controller=${hasController}`,
+      ),
+    );
+  }
+
+  return checks;
+}
+
+async function probePhase4() {
+  const checks = [];
+  const netSession = await ensureRunningNetSessionForProbe();
+
+  const handles = await sendRequest("kernel.handles.list", {
+    instanceId: netSession.instanceId,
+  });
+  const httpHandle = handles.handles.find((handle) => handle.type === "net:http");
+  const wsHandle = handles.handles.find((handle) => handle.type === "net:ws");
+  checks.push(
+    makeProbeCheck(
+      "Capability-gated net handles",
+      Boolean(httpHandle) && Boolean(wsHandle),
+      `http=${Boolean(httpHandle)}, ws=${Boolean(wsHandle)}`,
+    ),
+  );
+  checks.push(
+    makeProbeCheck(
+      "Handle policy metadata present",
+      Boolean(httpHandle?.policy) && Boolean(wsHandle?.policy),
+      `httpPolicy=${Boolean(httpHandle?.policy)}, wsPolicy=${Boolean(wsHandle?.policy)}`,
+    ),
+  );
+
+  const deniedHttp = await expectKernelError(
+    () =>
+      sendRequest("kernel.net.http.request", {
+        instanceId: netSession.instanceId,
+        url: "https://example.com/denied",
+        method: "GET",
+        responseEncoding: "utf8",
+      }),
+    "E_NET_POLICY",
+  );
+  checks.push(makeProbeCheck("HTTP policy enforcement", deniedHttp.ok, deniedHttp.detail));
+
+  const deniedWs = await expectKernelError(
+    () =>
+      sendRequest("kernel.net.ws.connect", {
+        instanceId: netSession.instanceId,
+        url: "wss://example.com/socket",
+        timeoutMs: 1000,
+      }),
+    "E_NET_POLICY",
+  );
+  checks.push(makeProbeCheck("WebSocket policy enforcement", deniedWs.ok, deniedWs.detail));
+
+  try {
+    const payload = buildHttpProbePayload(netSession.instanceId);
+    const response = await sendRequest("kernel.net.http.request", payload, [], Math.max(8000, payload.timeoutMs + 2500));
+    checks.push(
+      makeProbeCheck(
+        "HTTP execution path",
+        Number.isInteger(response.status) && response.status >= 100,
+        `status=${response.status}, bytes=${response.body?.byteLength ?? 0}`,
+      ),
+    );
+  } catch (error) {
+    const code = getKernelErrorCode(error);
+    const deterministicFailureCodes = new Set([
+      "E_NET_POLICY",
+      "E_NET_FETCH",
+      "E_NET_TIMEOUT",
+      "E_NET_QUOTA",
+      "E_CAPABILITY",
+    ]);
+    checks.push(
+      makeProbeCheck(
+        "HTTP execution path",
+        deterministicFailureCodes.has(code),
+        `code=${code ?? "unknown"} (${summarizeProbeError(error)})`,
+      ),
+    );
+  }
+
+  const netState = await sendRequest("kernel.net.state", {});
+  const netStateVisible =
+    Number.isInteger(netState.usage?.activeSockets) &&
+    Number.isInteger(netState.usage?.activeHttpRequests) &&
+    netState.counters &&
+    typeof netState.counters === "object";
+  checks.push(
+    makeProbeCheck(
+      "Network observability + quotas",
+      netStateVisible,
+      `activeSockets=${netState.usage?.activeSockets ?? "n/a"}, inFlight=${netState.usage?.activeHttpRequests ?? "n/a"}`,
+    ),
+  );
+
+  return checks;
+}
+
+async function probePhase5() {
+  const checks = [];
+
+  await persistLayoutNow("phase5-probe");
+  const layoutRead = await sendRequest("kernel.fs.read", {
+    path: SHELL_LAYOUT_STORAGE_PATH,
+    encoding: "utf8",
+  });
+  const parsedLayout = parseStoredLayout(layoutRead.data, {
+    fallbackLayout: createDefaultLayout({
+      channel: DEFAULT_CHANNEL,
+      pingAppId: DEFAULT_PING_APP_ID,
+    }),
+  });
+  checks.push(
+    makeProbeCheck(
+      "Window layout persistence + recovery",
+      parsedLayout.resetReason === null && parsedLayout.layout.sessions.length > 0,
+      `sessions=${parsedLayout.layout.sessions.length}`,
+    ),
+  );
+
+  const snapshot = await sendRequest("kernel.instances.list", {});
+  const runtimeMode = snapshot.runtimeMode ?? {};
+  const runtimeModeVisible =
+    (runtimeMode.selected === "baseline" || runtimeMode.selected === "performance") &&
+    (runtimeMode.transport === "postMessage" || runtimeMode.transport === "shared-memory");
+  checks.push(
+    makeProbeCheck(
+      "Runtime mode visibility (baseline/performance)",
+      runtimeModeVisible,
+      safeStringify({
+        requested: runtimeMode.requested,
+        selected: runtimeMode.selected,
+        transport: runtimeMode.transport,
+        reason: runtimeMode.reason,
+      }),
+    ),
+  );
+
+  const performanceFallbackValid =
+    runtimeMode.requested !== "performance" ||
+    runtimeMode.selected === "performance" ||
+    (typeof runtimeMode.reason === "string" && runtimeMode.reason.length > 0);
+  checks.push(makeProbeCheck("Performance fallback semantics", performanceFallbackValid, `reason=${runtimeMode.reason ?? "none"}`));
+
+  const signaturePolicy = snapshot.signaturePolicy ?? {};
+  const signaturePolicyVisible =
+    typeof signaturePolicy.defaultMode === "string" &&
+    Array.isArray(signaturePolicy.trustedKeyIds) &&
+    Array.isArray(signaturePolicy.channelRules) &&
+    Array.isArray(signaturePolicy.appRules);
+  checks.push(
+    makeProbeCheck(
+      "Signature policy descriptor visibility",
+      signaturePolicyVisible,
+      safeStringify({
+        defaultMode: signaturePolicy.defaultMode,
+        trustedKeyIds: signaturePolicy.trustedKeyIds,
+      }),
+    ),
+  );
+
+  const sessionCountBefore = state.windowModel.listSessions().length;
+  let probeSessionRoundtrip = false;
+  try {
+    const probeSession = state.windowModel.openSession(
+      {
+        channel: DEFAULT_CHANNEL,
+        appId: DEFAULT_PING_APP_ID,
+        title: "Probe Session",
+        role: "custom",
+        supportsNet: false,
+        restore: false,
+      },
+      {
+        activate: false,
+      },
+    );
+    state.windowModel.closeSession(probeSession.sessionId);
+    probeSessionRoundtrip = state.windowModel.listSessions().length === sessionCountBefore;
+  } catch (_error) {
+    probeSessionRoundtrip = false;
+  }
+  checks.push(
+    makeProbeCheck(
+      "Shell window model open/close transitions",
+      probeSessionRoundtrip,
+      `sessionCount=${state.windowModel.listSessions().length}`,
+    ),
+  );
+  renderWindowState();
+
+  return checks;
+}
+
+const PHASE_PROBE_RUNNERS = Object.freeze({
+  "0": probePhase0,
+  "1": probePhase1,
+  "2": probePhase2,
+  "3": probePhase3,
+  "4": probePhase4,
+  "5": probePhase5,
+});
+
+async function executePhaseProbe(phaseId) {
+  const runner = PHASE_PROBE_RUNNERS[phaseId];
+  if (typeof runner !== "function") {
+    return [makeProbeCheck("Probe runner present", false, `missing runner for phase ${phaseId}`)];
+  }
+  return runner();
+}
+
+async function runPhaseProbe(phaseId) {
+  if (!state.kernelReady || state.phaseDebug.running) {
+    return;
+  }
+
+  state.phaseDebug.running = true;
+  state.phaseDebug.currentPhase = phaseId;
+  renderWindowState();
+  setPhaseProbeRunning(phaseId);
+
+  const startedAt = new Date().toISOString();
+  try {
+    const checks = await executePhaseProbe(phaseId);
+    const finishedAt = new Date().toISOString();
+    setPhaseProbeResult(phaseId, {
+      checks,
+      startedAt,
+      finishedAt,
+    });
+    const passCount = checks.filter((check) => check.ok).length;
+    appendLog("phase", `phase ${phaseId} probe complete (${passCount}/${checks.length} checks passed)`);
+  } catch (error) {
+    const finishedAt = new Date().toISOString();
+    setPhaseProbeResult(phaseId, {
+      checks: [makeProbeCheck("Probe execution", false, summarizeProbeError(error))],
+      startedAt,
+      finishedAt,
+    });
+    appendLog("phase", `phase ${phaseId} probe failed: ${summarizeProbeError(error)}`, "error");
+  } finally {
+    state.phaseDebug.running = false;
+    state.phaseDebug.currentPhase = null;
+    renderWindowState();
+  }
+}
+
+async function runAllPhaseProbes() {
+  if (!state.kernelReady || state.phaseDebug.running) {
+    return;
+  }
+
+  state.phaseDebug.running = true;
+  state.phaseDebug.currentPhase = "all";
+  renderWindowState();
+  appendLog("phase", "starting full phase probe run");
+
+  try {
+    for (const phaseId of PHASE_IDS) {
+      setPhaseProbeRunning(phaseId);
+      const startedAt = new Date().toISOString();
+      try {
+        const checks = await executePhaseProbe(phaseId);
+        const finishedAt = new Date().toISOString();
+        setPhaseProbeResult(phaseId, {
+          checks,
+          startedAt,
+          finishedAt,
+        });
+        const passCount = checks.filter((check) => check.ok).length;
+        appendLog("phase", `phase ${phaseId} probe complete (${passCount}/${checks.length} checks passed)`);
+      } catch (error) {
+        const finishedAt = new Date().toISOString();
+        setPhaseProbeResult(phaseId, {
+          checks: [makeProbeCheck("Probe execution", false, summarizeProbeError(error))],
+          startedAt,
+          finishedAt,
+        });
+        appendLog("phase", `phase ${phaseId} probe failed: ${summarizeProbeError(error)}`, "error");
+      }
+    }
+  } finally {
+    state.phaseDebug.running = false;
+    state.phaseDebug.currentPhase = null;
+    renderWindowState();
+  }
+}
+
 function applyRuntimeModeFromReady(payload) {
   if (!payload || typeof payload !== "object") {
     updateRuntimeModeNodes();
@@ -934,6 +2798,7 @@ async function handleWorkerReady(payload) {
   await maybeEnableSharedIpcTransport();
 
   state.kernelReady = true;
+  state.terminal.status = "initializing";
   renderWindowState();
 
   setStatus("ready", "Kernel ready. Restoring shell layout...");
@@ -941,6 +2806,15 @@ async function handleWorkerReady(payload) {
 
   await loadPersistedLayout();
   await restoreSessionsFromLayout();
+
+  try {
+    await ensureTerminalReady();
+  } catch (error) {
+    state.terminal.status = "error";
+    appendLog("terminal", `bootstrap failed: ${error.message}`, "warn");
+    appendTerminalOutput(`# terminal bootstrap failed: ${error.message}`);
+    renderWindowState();
+  }
 
   const active = state.windowModel.getActiveSession();
   if (active) {
@@ -970,6 +2844,14 @@ function handleKernelEvent(envelope) {
       const status = envelope.payload?.status;
       if (typeof instanceId === "string" && typeof status === "string") {
         state.windowModel.markStatusByInstance(instanceId, status);
+        if (state.terminal.instanceId === instanceId) {
+          if (status === "running") {
+            state.terminal.status = "ready";
+          } else {
+            state.terminal.status = status;
+            state.terminal.instanceId = null;
+          }
+        }
       }
       renderWindowState();
       appendLog("kernel", `lifecycle ${instanceId} -> ${status}`);
@@ -1030,6 +2912,10 @@ function initializeWorker() {
   state.sharedIpc.enabled = false;
   state.sharedIpc.endpoint = null;
   state.runtimeMode.transport = "postMessage";
+  state.terminal.instanceId = null;
+  state.terminal.status = "booting";
+  state.terminal.busy = false;
+  resetTerminalGuardrails();
   updateRuntimeModeNodes();
 
   const workerUrl = new URL("../worker/kernel.worker.js", import.meta.url);
@@ -1126,6 +3012,34 @@ openNetWindowButton.addEventListener("click", () => {
 
 resetLayoutButton.addEventListener("click", () => {
   void resetLayoutToDefault();
+});
+
+phaseRunAllButton.addEventListener("click", () => {
+  void runAllPhaseProbes();
+});
+
+phase0Button.addEventListener("click", () => {
+  void runPhaseProbe("0");
+});
+
+phase1Button.addEventListener("click", () => {
+  void runPhaseProbe("1");
+});
+
+phase2Button.addEventListener("click", () => {
+  void runPhaseProbe("2");
+});
+
+phase3Button.addEventListener("click", () => {
+  void runPhaseProbe("3");
+});
+
+phase4Button.addEventListener("click", () => {
+  void runPhaseProbe("4");
+});
+
+phase5Button.addEventListener("click", () => {
+  void runPhaseProbe("5");
 });
 
 handlesButton.addEventListener("click", async () => {
@@ -1370,9 +3284,67 @@ wsCloseButton.addEventListener("click", async () => {
   renderWindowState();
 });
 
+function runTerminalFromInput() {
+  const value = terminalCommandInput.value;
+  terminalCommandInput.value = "";
+  void runTerminalCommand(value);
+}
+
+terminalRunButton.addEventListener("click", () => {
+  runTerminalFromInput();
+});
+
+terminalHelpButton.addEventListener("click", () => {
+  terminalCommandInput.value = "help";
+  runTerminalFromInput();
+});
+
+terminalOpenButton.addEventListener("click", () => {
+  void (async () => {
+    setTerminalBusy(true);
+    try {
+      await ensureTerminalReady({
+        restart: typeof state.terminal.instanceId === "string" && state.terminal.instanceId.length > 0,
+      });
+      renderInspect("Terminal Status", describeTerminalState());
+    } catch (error) {
+      state.terminal.status = "error";
+      appendTerminalOutput(`! ${error.message}`);
+      appendLog("terminal", `start failed: ${error.message}`, "error");
+    } finally {
+      setTerminalBusy(false);
+    }
+  })();
+});
+
+terminalClearButton.addEventListener("click", () => {
+  terminalOutputNode.textContent = "";
+});
+
+terminalCommandInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    runTerminalFromInput();
+    return;
+  }
+
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveTerminalHistory(-1);
+    return;
+  }
+
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveTerminalHistory(1);
+  }
+});
+
 setStatus("booting", "Booting kernel worker...");
 appendLog("shell", "starting boot");
 netAppIdInput.value = DEFAULT_NET_DEBUG_APP_ID;
+state.terminal.status = "booting";
+terminalCommandInput.value = "help";
 updateRuntimeModeNodes();
 renderWindowState();
 

@@ -20,6 +20,7 @@ test("phase0 smoke: boot -> install -> spawn -> IPC -> log", async () => {
   const channel = JSON.parse(await readFile(new URL("../src/channels/stable.json", import.meta.url), "utf8"));
   assert.equal(channel.schema, "web-kernel.channel.v1");
   assert.ok(channel.apps["demo.ping-logger"], "expected stable channel entry for demo app");
+  assert.ok(channel.apps["user.terminal"], "expected stable channel entry for terminal package");
 
   const outbound = [];
   const runtime = new KernelRuntime({

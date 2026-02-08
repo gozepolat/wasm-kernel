@@ -57,12 +57,12 @@ async function boot(runtime, outbound) {
   assert.equal(ack.ok, true);
 }
 
-async function installDemoPackage(runtime, outbound, overrides = {}) {
+async function installPackage(runtime, outbound, appId = "demo.ping-logger", overrides = {}) {
   const response = await invoke(runtime, outbound, {
     method: "kernel.package.install",
     payload: {
       channel: "stable",
-      appId: "demo.ping-logger",
+      appId,
       ...overrides,
     },
   });
@@ -70,8 +70,8 @@ async function installDemoPackage(runtime, outbound, overrides = {}) {
   return response.result;
 }
 
-async function spawn(runtime, outbound, overrides = {}) {
-  const install = await installDemoPackage(runtime, outbound, overrides.install ?? {});
+async function spawn(runtime, outbound, appId = "demo.ping-logger", overrides = {}) {
+  const install = await installPackage(runtime, outbound, appId, overrides.install ?? {});
   const response = await invoke(runtime, outbound, {
     method: "kernel.spawn",
     payload: {
@@ -222,6 +222,58 @@ test("phase1: ipc send/recv with handle transfer rules", async () => {
   assert.equal(pingWithoutIpc.error.code, "E_CAPABILITY");
 });
 
+test("phase1: proc capability grants userland terminal inspection and fs access", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+  const terminal = await spawn(runtime, outbound, "user.terminal");
+  assert.deepEqual(terminal.capabilities, ["log", "ipc", "proc"]);
+
+  const listedHandles = await invoke(runtime, outbound, {
+    method: "kernel.handles.list",
+    payload: {
+      instanceId: terminal.instanceId,
+    },
+  });
+  assert.equal(listedHandles.ok, true);
+  const procHandle = listedHandles.result.handles.find((handle) => handle.type === "proc");
+  assert.ok(procHandle, "missing proc handle on terminal app");
+  assert.deepEqual(procHandle.rights, ["inspect", "list", "proxy", "spawn", "stop"]);
+
+  const listFromTerminal = await invoke(runtime, outbound, {
+    from: terminal.instanceId,
+    method: "kernel.instances.list",
+    payload: {},
+  });
+  assert.equal(listFromTerminal.ok, true);
+  assert.ok(
+    listFromTerminal.result.instances.some((instance) => instance.instanceId === terminal.instanceId),
+    "terminal principal cannot inspect runtime instances",
+  );
+
+  const writeFromTerminal = await invoke(runtime, outbound, {
+    from: terminal.instanceId,
+    method: "kernel.fs.write",
+    payload: {
+      path: "/data/terminal/probe.txt",
+      data: "hello-terminal",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(writeFromTerminal.ok, true);
+
+  const readFromTerminal = await invoke(runtime, outbound, {
+    from: terminal.instanceId,
+    method: "kernel.fs.read",
+    payload: {
+      path: "/data/terminal/probe.txt",
+      encoding: "utf8",
+    },
+  });
+  assert.equal(readFromTerminal.ok, true);
+  assert.equal(readFromTerminal.result.data, "hello-terminal");
+});
+
 test("phase1: quotas for memory pages, ipc queue depth, and message size", async () => {
   const { runtime, outbound } = createRuntime({
     maxMemoryPages: 1,
@@ -230,12 +282,12 @@ test("phase1: quotas for memory pages, ipc queue depth, and message size", async
   });
 
   await boot(runtime, outbound);
-  const app1 = await spawn(runtime, outbound, { memoryPages: 1 });
+  const app1 = await spawn(runtime, outbound, "demo.ping-logger", { memoryPages: 1 });
 
   const secondSpawn = await invoke(runtime, outbound, {
     method: "kernel.spawn",
     payload: {
-      packageRef: (await installDemoPackage(runtime, outbound)).packageRef,
+      packageRef: (await installPackage(runtime, outbound)).packageRef,
       memoryPages: 1,
     },
   });
