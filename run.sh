@@ -36,6 +36,28 @@ docker_build_runtime_stage() {
     "${ROOT_DIR}"
 }
 
+port_in_use() {
+  local port="$1"
+  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${port}$"
+}
+
+pick_available_port() {
+  local requested="$1"
+  local candidate="${requested}"
+  local max_tries=100
+  local tries=0
+
+  while port_in_use "${candidate}"; do
+    tries=$((tries + 1))
+    if [ "${tries}" -ge "${max_tries}" ]; then
+      return 1
+    fi
+    candidate=$((candidate + 1))
+  done
+
+  echo "${candidate}"
+}
+
 case "${MODE}" in
   loop|test)
     echo "[run.sh] build -> test in Docker"
@@ -53,7 +75,18 @@ case "${MODE}" in
   serve)
     echo "[run.sh] building runtime image and starting server"
     docker_build_runtime_stage
-    docker run --rm -p "${PORT}:8080" "${IMAGE_NAME}:runtime"
+    SERVE_PORT="${PORT}"
+    if port_in_use "${SERVE_PORT}"; then
+      ALT_PORT="$(pick_available_port "${SERVE_PORT}" || true)"
+      if [ -z "${ALT_PORT}" ]; then
+        echo "[run.sh] no available host port found starting from ${SERVE_PORT}"
+        exit 1
+      fi
+      echo "[run.sh] host port ${SERVE_PORT} is in use, using ${ALT_PORT} instead"
+      SERVE_PORT="${ALT_PORT}"
+    fi
+    echo "[run.sh] serving on http://localhost:${SERVE_PORT}"
+    docker run --rm -p "${SERVE_PORT}:8080" "${IMAGE_NAME}:runtime"
     ;;
   clean)
     echo "[run.sh] removing dist"
