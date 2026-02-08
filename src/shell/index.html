@@ -3,37 +3,61 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Web Kernel Phase 0</title>
+    <title>Web Kernel Playground</title>
     <style>
       :root {
         color-scheme: light;
         font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+        --bg-a: #f5fbff;
+        --bg-b: #eef7ff;
+        --bg-c: #fff9ea;
+        --ink: #162231;
+        --muted: #4b5f77;
+        --line: #c3d4e7;
+        --card: rgba(255, 255, 255, 0.82);
+        --accent: #005c8c;
+        --accent-2: #0f7b5f;
+        --warn: #9c2f1f;
+      }
+
+      * {
+        box-sizing: border-box;
       }
 
       body {
         margin: 0;
         min-height: 100vh;
-        background: linear-gradient(160deg, #f7fbff, #eef7ff 45%, #fef8e1);
-        color: #162231;
+        background: radial-gradient(circle at top right, #dff2ff 0, transparent 40%),
+          linear-gradient(160deg, var(--bg-a), var(--bg-b) 48%, var(--bg-c));
+        color: var(--ink);
       }
 
       main {
-        box-sizing: border-box;
-        max-width: 920px;
+        max-width: 1060px;
         margin: 0 auto;
-        padding: 2rem 1.5rem 2.5rem;
+        padding: 1.75rem 1.25rem 2.25rem;
       }
 
       h1 {
-        margin-top: 0;
-        font-size: 1.85rem;
+        margin: 0;
+        font-size: 1.95rem;
+      }
+
+      .subtitle {
+        margin: 0.35rem 0 1rem;
+        color: var(--muted);
+      }
+
+      .card {
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 1rem;
+        background: var(--card);
+        backdrop-filter: blur(1.5px);
       }
 
       .status-card {
-        border: 1px solid #c8d8ea;
-        border-radius: 12px;
-        padding: 1rem;
-        background: rgba(255, 255, 255, 0.8);
+        margin-bottom: 1rem;
       }
 
       #status[data-state="ready"] {
@@ -41,62 +65,234 @@
       }
 
       #status[data-state="error"] {
-        color: #9c2f1f;
+        color: var(--warn);
       }
 
       .meta {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-        gap: 0.75rem;
-        margin-top: 0.85rem;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 0.7rem;
+      }
+
+      .meta p {
+        margin: 0.35rem 0;
       }
 
       .actions {
-        margin-top: 1rem;
+        margin-top: 0.9rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.55rem;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        gap: 0.9rem;
+        margin-bottom: 0.9rem;
+      }
+
+      .field-grid {
+        display: grid;
+        gap: 0.55rem;
+      }
+
+      .row {
+        display: grid;
+        gap: 0.5rem;
+        grid-template-columns: 1fr;
+      }
+
+      @media (min-width: 700px) {
+        .row.two {
+          grid-template-columns: 1fr 1fr;
+        }
+
+        .row.three {
+          grid-template-columns: 1fr 1fr 1fr;
+        }
+      }
+
+      h2 {
+        margin: 0 0 0.7rem;
+        font-size: 1.06rem;
+      }
+
+      label {
+        display: grid;
+        gap: 0.25rem;
+        font-size: 0.9rem;
+        color: #25394f;
+      }
+
+      input,
+      select,
+      textarea {
+        border: 1px solid #a7bdd6;
+        border-radius: 8px;
+        padding: 0.5rem 0.6rem;
+        font: inherit;
+        color: #163148;
+        background: #fff;
+      }
+
+      textarea {
+        min-height: 88px;
+        resize: vertical;
       }
 
       button {
         border: none;
         border-radius: 8px;
-        padding: 0.6rem 1rem;
+        padding: 0.6rem 0.95rem;
         cursor: pointer;
-        background: #005c8c;
+        background: var(--accent);
         color: #fff;
         font-weight: 600;
       }
 
+      button.alt {
+        background: var(--accent-2);
+      }
+
       button:disabled {
-        opacity: 0.45;
+        opacity: 0.42;
         cursor: not-allowed;
       }
 
+      .ws-state,
+      .hint {
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+
       pre {
-        margin-top: 1rem;
-        min-height: 280px;
-        max-height: 55vh;
+        margin: 0.75rem 0 0;
+        min-height: 140px;
+        max-height: 40vh;
         overflow-y: auto;
         background: #0d1b2a;
         color: #dbe8f5;
         border-radius: 10px;
-        padding: 1rem;
-        line-height: 1.5;
+        padding: 0.85rem;
+        line-height: 1.42;
+        font-size: 0.88rem;
+      }
+
+      #console {
+        min-height: 260px;
+        margin-top: 0.9rem;
       }
     </style>
   </head>
   <body>
     <main>
-      <h1>Phase 0 Demo: Single Worker Kernel</h1>
-      <section class="status-card">
+      <h1>Web Kernel Playground</h1>
+      <p class="subtitle">Single-worker baseline + Phase 4 HTTP/WebSocket capability debugging.</p>
+
+      <section class="card status-card">
         <p id="status" data-state="booting">Booting kernel worker...</p>
         <div class="meta">
           <p>Workers: <strong id="worker-count">0</strong></p>
-          <p>Instance: <strong id="instance-state">none</strong></p>
+          <p>Ping App: <strong id="instance-state">none</strong></p>
+          <p>Net App: <strong id="net-instance-state">none</strong></p>
+          <p>WS Conn: <strong id="ws-state">disconnected</strong></p>
           <p>Artifact: <strong id="artifact-state">unloaded</strong></p>
         </div>
         <div class="actions">
           <button id="ping-btn" type="button" disabled>Send Ping</button>
+          <label>
+            Net App Id
+            <input id="net-app-id" type="text" value="demo.net-debug" />
+          </label>
+          <button id="spawn-net-btn" type="button" class="alt" disabled>Spawn Net App</button>
+          <button id="handles-btn" type="button" disabled>List Net Handles</button>
+          <button id="net-state-btn" type="button" disabled>Inspect Net State</button>
         </div>
       </section>
+
+      <section class="grid">
+        <article class="card">
+          <h2>HTTP Debug</h2>
+          <div class="field-grid">
+            <div class="row two">
+              <label>
+                URL
+                <input id="http-url" type="text" value="https://httpbin.org/get" />
+              </label>
+              <label>
+                Method
+                <select id="http-method">
+                  <option value="GET" selected>GET</option>
+                  <option value="POST">POST</option>
+                </select>
+              </label>
+            </div>
+            <div class="row three">
+              <label>
+                Timeout (ms)
+                <input id="http-timeout" type="number" value="3500" min="1" step="1" />
+              </label>
+              <label>
+                Header Name
+                <input id="http-header-name" type="text" value="accept" />
+              </label>
+              <label>
+                Header Value
+                <input id="http-header-value" type="text" value="application/json" />
+              </label>
+            </div>
+            <label>
+              Body (UTF-8)
+              <textarea id="http-body" placeholder='{"debug":true}'></textarea>
+            </label>
+          </div>
+          <div class="actions">
+            <button id="http-send-btn" type="button" disabled>Send HTTP Request</button>
+          </div>
+          <p class="hint">Use `demo.net-debug` app for public endpoint tests.</p>
+        </article>
+
+        <article class="card">
+          <h2>WebSocket Debug</h2>
+          <div class="field-grid">
+            <div class="row two">
+              <label>
+                URL
+                <input id="ws-url" type="text" value="wss://ws.postman-echo.com/raw" />
+              </label>
+              <label>
+                Protocols (comma-separated)
+                <input id="ws-protocols" type="text" value="" placeholder="chat.v1" />
+              </label>
+            </div>
+            <div class="row two">
+              <label>
+                Timeout (ms)
+                <input id="ws-timeout" type="number" value="3500" min="1" step="1" />
+              </label>
+              <label>
+                Message
+                <input id="ws-message" type="text" value="hello from shell" />
+              </label>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="ws-connect-btn" type="button" disabled>Connect</button>
+            <button id="ws-send-btn" type="button" disabled>Send</button>
+            <button id="ws-recv-btn" type="button" disabled>Recv</button>
+            <button id="ws-close-btn" type="button" disabled>Close</button>
+          </div>
+          <p class="ws-state">Use `Recv` to drain queued WS frames from kernel mailbox.</p>
+        </article>
+      </section>
+
+      <section class="card">
+        <h2>Inspector Output</h2>
+        <pre id="inspect-output" aria-live="polite">Inspector ready.</pre>
+      </section>
+
       <pre id="console" aria-live="polite"></pre>
     </main>
     <script type="module" src="./shell/loader.js"></script>

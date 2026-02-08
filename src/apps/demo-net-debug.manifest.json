@@ -1,0 +1,26 @@
+{
+  "id": "demo.net-debug",
+  "name": "Phase4 Network Debug",
+  "version": "0.0.1",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc", "net:http", "net:ws"],
+  "capabilityPolicies": {
+    "net:http": {
+      "allowedOrigins": ["https://httpbin.org", "https://jsonplaceholder.typicode.com"],
+      "allowedMethods": ["GET", "POST"],
+      "allowedPathPrefixes": ["/get", "/post", "/anything", "/posts", "/todos"],
+      "allowedHeaders": ["accept", "content-type", "x-debug"],
+      "maxRequestBytes": 8192,
+      "maxResponseBytes": 32768,
+      "maxTimeoutMs": 6000
+    },
+    "net:ws": {
+      "allowedOrigins": ["wss://ws.postman-echo.com"],
+      "allowedPathPrefixes": ["/"],
+      "maxQueueDepth": 8,
+      "maxMessageBytes": 2048,
+      "connectTimeoutMs": 4000
+    }
+  },
+  "description": "A demo manifest for interactive HTTP and WebSocket debugging from the shell UI."
+}

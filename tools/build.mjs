@@ -15,9 +15,11 @@ async function build() {
   await mkdir(resolve(distDir, "shell"), { recursive: true });
 
   await cp(resolve(rootDir, "src/shell/loader.js"), resolve(distDir, "shell/loader.js"));
+  await cp(resolve(rootDir, "src/shell/service-worker.js"), resolve(distDir, "service-worker.js"));
   await copyTree(resolve(rootDir, "src/shared"), resolve(distDir, "shared"));
   await copyTree(resolve(rootDir, "src/worker"), resolve(distDir, "worker"));
   await copyTree(resolve(rootDir, "src/apps"), resolve(distDir, "apps"));
+  await copyTree(resolve(rootDir, "src/channels"), resolve(distDir, "channels"));
   await cp(resolve(rootDir, "src/shell/index.html"), resolve(distDir, "index.html"));
 
   const manifestPath = resolve(distDir, "apps/demo-app.manifest.json");
@@ -27,6 +29,8 @@ async function build() {
 
   const workerPath = resolve(distDir, "worker/kernel.worker.js");
   await stat(workerPath);
+  await stat(resolve(distDir, "channels/stable.json"));
+  await stat(resolve(distDir, "service-worker.js"));
 
   console.log(`dist built: 1 worker entry, 1 app artifact (${manifest.entry})`);
 }

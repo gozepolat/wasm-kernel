@@ -1,0 +1,27 @@
+{
+  "id": "demo.net-client",
+  "name": "Phase4 Net Client",
+  "version": "0.0.1",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc", "net:http", "net:ws"],
+  "capabilityPolicies": {
+    "net:http": {
+      "allowedOrigins": ["https://api.test"],
+      "allowedMethods": ["GET", "POST"],
+      "allowedPathPrefixes": ["/allowed"],
+      "allowedHeaders": ["content-type", "x-test"],
+      "maxRequestBytes": 4096,
+      "maxResponseBytes": 4096,
+      "maxTimeoutMs": 2000
+    },
+    "net:ws": {
+      "allowedOrigins": ["wss://ws.test"],
+      "allowedPathPrefixes": ["/socket"],
+      "allowedProtocols": ["chat.v1"],
+      "maxQueueDepth": 4,
+      "maxMessageBytes": 1024,
+      "connectTimeoutMs": 1500
+    }
+  },
+  "description": "A demo manifest that exercises capability-gated HTTP and WebSocket APIs."
+}

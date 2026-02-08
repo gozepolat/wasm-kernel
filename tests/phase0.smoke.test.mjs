@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { createEnvelope } from "../src/shared/ipc.js";
 import { KernelRuntime } from "../src/worker/runtime.js";
-
-function toArrayBuffer(buffer) {
-  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-}
+import { createLocalFetch, TEST_RUNTIME_URL } from "./test-utils.mjs";
 
 function takeResponse(messages, requestId) {
   const response = messages.find((message) => message.requestId === requestId && message.method === "ipc.response");
@@ -15,20 +12,22 @@ function takeResponse(messages, requestId) {
   return response;
 }
 
-test("phase0 smoke: boot -> spawn -> IPC -> log", async () => {
+test("phase0 smoke: boot -> install -> spawn -> IPC -> log", async () => {
   const loaderSource = await readFile(new URL("../src/shell/loader.js", import.meta.url), "utf8");
   const workerStartMatches = loaderSource.match(/\bnew Worker\s*\(/g) ?? [];
   assert.equal(workerStartMatches.length, 1, "expected exactly one worker bootstrap in loader");
 
-  const appArtifacts = await readdir(new URL("../src/apps/", import.meta.url));
-  const wasmArtifacts = appArtifacts.filter((name) => name.endsWith(".wasm"));
-  assert.deepEqual(wasmArtifacts, ["demo-app.wasm"], "expected exactly one Wasm app artifact");
+  const channel = JSON.parse(await readFile(new URL("../src/channels/stable.json", import.meta.url), "utf8"));
+  assert.equal(channel.schema, "web-kernel.channel.v1");
+  assert.ok(channel.apps["demo.ping-logger"], "expected stable channel entry for demo app");
 
   const outbound = [];
   const runtime = new KernelRuntime({
     postMessage: (message) => {
       outbound.push(structuredClone(message));
     },
+    fetchImpl: createLocalFetch(import.meta.url),
+    runtimeUrl: TEST_RUNTIME_URL,
   });
 
   runtime.start();
@@ -47,10 +46,24 @@ test("phase0 smoke: boot -> spawn -> IPC -> log", async () => {
   assert.equal(ackResponse.payload.ok, true);
   assert.equal(ackResponse.payload.result.acknowledged, true);
 
-  const manifest = JSON.parse(
-    await readFile(new URL("../src/apps/demo-app.manifest.json", import.meta.url), "utf8"),
+  await runtime.handleEnvelope(
+    createEnvelope({
+      from: "shell",
+      to: "kernel",
+      method: "kernel.package.install",
+      requestId: "req-install",
+      payload: {
+        channel: "stable",
+        appId: "demo.ping-logger",
+      },
+    }),
   );
-  const wasmFile = await readFile(new URL("../src/apps/demo-app.wasm", import.meta.url));
+  const installResponse = takeResponse(outbound, "req-install");
+  assert.equal(installResponse.payload.ok, true);
+
+  const packageRef = installResponse.payload.result.packageRef;
+  assert.equal(packageRef.channel, "stable");
+  assert.equal(packageRef.appId, "demo.ping-logger");
 
   await runtime.handleEnvelope(
     createEnvelope({
@@ -59,8 +72,7 @@ test("phase0 smoke: boot -> spawn -> IPC -> log", async () => {
       method: "kernel.spawn",
       requestId: "req-spawn",
       payload: {
-        manifest,
-        wasmBytes: toArrayBuffer(wasmFile),
+        packageRef,
       },
     }),
   );

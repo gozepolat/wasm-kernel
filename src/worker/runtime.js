@@ -6,18 +6,34 @@ import {
   makeSuccessPayload,
   normalizeError,
 } from "../shared/ipc.js";
+import { StorageController, decodeBytesData, encodeStringData } from "./storage.js";
 
-const DEMO_CAPABILITIES = Object.freeze(["log", "ipc"]);
+const SUPPORTED_CAPABILITIES = Object.freeze(["log", "ipc", "net:http", "net:ws"]);
 const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024;
 const DEFAULT_MAX_IPC_QUEUE_DEPTH = 64;
 const DEFAULT_MAX_MEMORY_PAGES = 256;
+const DEFAULT_MAX_HTTP_INFLIGHT_REQUESTS = 8;
+const DEFAULT_MAX_HTTP_REQUEST_BYTES = 32 * 1024;
+const DEFAULT_MAX_HTTP_RESPONSE_BYTES = 32 * 1024;
+const DEFAULT_MAX_HTTP_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_WS_CONNECTIONS = 8;
+const DEFAULT_MAX_WS_QUEUE_DEPTH = 32;
+const DEFAULT_MAX_WS_MESSAGE_BYTES = 32 * 1024;
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 5_000;
+const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
+const DEFAULT_CHANNEL = "stable";
+const DEFAULT_APP_ID = "demo.ping-logger";
+const SHA256_PREFIX = "sha256:";
 
 const HANDLE_RIGHTS = Object.freeze({
   proc: Object.freeze(["spawn", "stop", "list", "inspect", "proxy"]),
   ipc: Object.freeze(["send", "recv", "transfer"]),
   log: Object.freeze(["emit"]),
+  "net:http": Object.freeze(["request"]),
+  "net:ws": Object.freeze(["connect", "send", "recv", "close"]),
 });
 
 function isPlainObject(value) {
@@ -105,6 +121,13 @@ function ensureNonNegativeInteger(value, fieldName, code = "E_QUOTA") {
   return value;
 }
 
+function ensurePositiveInteger(value, fieldName, code = "E_QUOTA") {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new KernelError(code, `${fieldName} must be a positive integer`);
+  }
+  return value;
+}
+
 function uniqueStrings(values, fieldName, code = "E_IPC") {
   if (!Array.isArray(values)) {
     throw new KernelError(code, `${fieldName} must be an array`);
@@ -120,6 +143,230 @@ function uniqueStrings(values, fieldName, code = "E_IPC") {
     }
   }
   return deduped;
+}
+
+function cloneSerializable(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof structuredClone === "function") {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+function ensureHttpMethod(value, fieldName, code = "E_NET_REQUEST") {
+  const method = ensureNonEmptyString(value, fieldName, code).toUpperCase();
+  if (!/^[A-Z]+$/.test(method)) {
+    throw new KernelError(code, `${fieldName} must be an uppercase HTTP token`);
+  }
+  return method;
+}
+
+function ensureHeaderName(value, fieldName, code = "E_NET_REQUEST") {
+  const name = ensureNonEmptyString(value, fieldName, code).toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(name)) {
+    throw new KernelError(code, `${fieldName} contains invalid header characters`);
+  }
+  return name;
+}
+
+function ensureWebSocketProtocol(value, fieldName, code = "E_NET_REQUEST") {
+  const protocol = ensureNonEmptyString(value, fieldName, code);
+  if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(protocol)) {
+    throw new KernelError(code, `${fieldName} contains invalid WebSocket protocol characters`);
+  }
+  return protocol.toLowerCase();
+}
+
+function normalizeOriginValue(rawOrigin, fieldName, allowedProtocols, code = "E_NET_POLICY") {
+  const raw = ensureNonEmptyString(rawOrigin, fieldName, code);
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (error) {
+    throw new KernelError(code, `${fieldName} must be a valid origin URL`, normalizeKernelError(error));
+  }
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new KernelError(code, `${fieldName} has unsupported protocol`, {
+      protocol: parsed.protocol,
+      allowedProtocols,
+    });
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new KernelError(code, `${fieldName} must not include path, query, or hash`);
+  }
+  return parsed.origin;
+}
+
+function normalizeOriginList(raw, fieldName, allowedProtocols, code = "E_NET_POLICY") {
+  const origins = uniqueStrings(raw, fieldName, code);
+  if (origins.length === 0) {
+    throw new KernelError(code, `${fieldName} must include at least one origin`);
+  }
+  return origins.map((origin, index) =>
+    normalizeOriginValue(origin, `${fieldName}[${index}]`, allowedProtocols, code),
+  );
+}
+
+function normalizePathPrefixes(raw, fieldName, code = "E_NET_POLICY") {
+  if (raw === undefined || raw === null) {
+    return ["/"];
+  }
+
+  const prefixes = uniqueStrings(raw, fieldName, code).map((prefix, index) => {
+    if (!prefix.startsWith("/")) {
+      throw new KernelError(code, `${fieldName}[${index}] must start with '/'`);
+    }
+    return prefix;
+  });
+
+  if (prefixes.length === 0) {
+    return ["/"];
+  }
+  return prefixes;
+}
+
+function normalizeOptionalHeaderList(raw, fieldName, code = "E_NET_POLICY") {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  return uniqueStrings(raw, fieldName, code).map((header, index) =>
+    ensureHeaderName(header, `${fieldName}[${index}]`, code),
+  );
+}
+
+function normalizeOptionalMethodList(raw, fieldName, code = "E_NET_POLICY") {
+  if (raw === undefined || raw === null) {
+    return ["GET"];
+  }
+  return uniqueStrings(raw, fieldName, code).map((method, index) =>
+    ensureHttpMethod(method, `${fieldName}[${index}]`, code),
+  );
+}
+
+function normalizeOptionalWsProtocols(raw, fieldName, code = "E_NET_POLICY") {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  return uniqueStrings(raw, fieldName, code).map((protocol, index) =>
+    ensureWebSocketProtocol(protocol, `${fieldName}[${index}]`, code),
+  );
+}
+
+function normalizeManifestHttpPolicy(rawPolicy, fieldName) {
+  if (!isPlainObject(rawPolicy)) {
+    throw new KernelError("E_MANIFEST", `${fieldName} must be an object`);
+  }
+
+  return {
+    allowedOrigins: normalizeOriginList(rawPolicy.allowedOrigins, `${fieldName}.allowedOrigins`, ["http:", "https:"], "E_MANIFEST"),
+    allowedMethods: normalizeOptionalMethodList(rawPolicy.allowedMethods, `${fieldName}.allowedMethods`, "E_MANIFEST"),
+    allowedPathPrefixes: normalizePathPrefixes(rawPolicy.allowedPathPrefixes, `${fieldName}.allowedPathPrefixes`, "E_MANIFEST"),
+    allowedHeaders: normalizeOptionalHeaderList(rawPolicy.allowedHeaders, `${fieldName}.allowedHeaders`, "E_MANIFEST"),
+    maxRequestBytes:
+      rawPolicy.maxRequestBytes === undefined
+        ? null
+        : ensureNonNegativeInteger(rawPolicy.maxRequestBytes, `${fieldName}.maxRequestBytes`, "E_MANIFEST"),
+    maxResponseBytes:
+      rawPolicy.maxResponseBytes === undefined
+        ? null
+        : ensureNonNegativeInteger(rawPolicy.maxResponseBytes, `${fieldName}.maxResponseBytes`, "E_MANIFEST"),
+    maxTimeoutMs:
+      rawPolicy.maxTimeoutMs === undefined
+        ? null
+        : ensurePositiveInteger(rawPolicy.maxTimeoutMs, `${fieldName}.maxTimeoutMs`, "E_MANIFEST"),
+  };
+}
+
+function normalizeManifestWsPolicy(rawPolicy, fieldName) {
+  if (!isPlainObject(rawPolicy)) {
+    throw new KernelError("E_MANIFEST", `${fieldName} must be an object`);
+  }
+
+  return {
+    allowedOrigins: normalizeOriginList(rawPolicy.allowedOrigins, `${fieldName}.allowedOrigins`, ["ws:", "wss:"], "E_MANIFEST"),
+    allowedPathPrefixes: normalizePathPrefixes(rawPolicy.allowedPathPrefixes, `${fieldName}.allowedPathPrefixes`, "E_MANIFEST"),
+    allowedProtocols: normalizeOptionalWsProtocols(rawPolicy.allowedProtocols, `${fieldName}.allowedProtocols`, "E_MANIFEST"),
+    maxQueueDepth:
+      rawPolicy.maxQueueDepth === undefined
+        ? null
+        : ensurePositiveInteger(rawPolicy.maxQueueDepth, `${fieldName}.maxQueueDepth`, "E_MANIFEST"),
+    maxMessageBytes:
+      rawPolicy.maxMessageBytes === undefined
+        ? null
+        : ensurePositiveInteger(rawPolicy.maxMessageBytes, `${fieldName}.maxMessageBytes`, "E_MANIFEST"),
+    connectTimeoutMs:
+      rawPolicy.connectTimeoutMs === undefined
+        ? null
+        : ensurePositiveInteger(rawPolicy.connectTimeoutMs, `${fieldName}.connectTimeoutMs`, "E_MANIFEST"),
+  };
+}
+
+function normalizeManifestCapabilityPolicies(manifest, requiredCapabilities) {
+  const rawPolicies = manifest.capabilityPolicies;
+  if (rawPolicies !== undefined && !isPlainObject(rawPolicies)) {
+    throw new KernelError("E_MANIFEST", "Manifest capabilityPolicies must be an object");
+  }
+
+  const capabilityPolicies = {};
+  if (requiredCapabilities.includes("net:http")) {
+    const rawHttpPolicy = rawPolicies?.["net:http"];
+    if (!isPlainObject(rawHttpPolicy)) {
+      throw new KernelError(
+        "E_MANIFEST",
+        "Manifest requesting net:http must include capabilityPolicies['net:http']",
+      );
+    }
+    capabilityPolicies["net:http"] = normalizeManifestHttpPolicy(rawHttpPolicy, "capabilityPolicies.net:http");
+  }
+
+  if (requiredCapabilities.includes("net:ws")) {
+    const rawWsPolicy = rawPolicies?.["net:ws"];
+    if (!isPlainObject(rawWsPolicy)) {
+      throw new KernelError("E_MANIFEST", "Manifest requesting net:ws must include capabilityPolicies['net:ws']");
+    }
+    capabilityPolicies["net:ws"] = normalizeManifestWsPolicy(rawWsPolicy, "capabilityPolicies.net:ws");
+  }
+
+  return capabilityPolicies;
+}
+
+function ensureSha256Digest(value, fieldName, code = "E_PACKAGE_POINTER") {
+  const digest = ensureNonEmptyString(value, fieldName, code);
+  const normalized = digest.startsWith(SHA256_PREFIX) ? digest.slice(SHA256_PREFIX.length) : digest;
+  if (!/^[a-f0-9]{64}$/i.test(normalized)) {
+    throw new KernelError(code, `${fieldName} must be a SHA-256 digest`);
+  }
+  return normalized.toLowerCase();
+}
+
+function ensureUrlString(value, fieldName, code = "E_PACKAGE_POINTER") {
+  return ensureNonEmptyString(value, fieldName, code);
+}
+
+function ensureChannelName(value, fieldName, code = "E_PACKAGE_POINTER") {
+  const channel = ensureNonEmptyString(value, fieldName, code);
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(channel)) {
+    throw new KernelError(code, `${fieldName} contains invalid characters`);
+  }
+  return channel;
+}
+
+function arrayBufferToHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  return Array.from(bytes)
+    .map((value) => value.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function sha256DigestHex(bytes) {
+  const cryptoApi = globalThis.crypto;
+  if (!cryptoApi || !cryptoApi.subtle) {
+    throw new KernelError("E_VERIFY", "crypto.subtle is required for SHA-256 verification");
+  }
+  const digestBuffer = await cryptoApi.subtle.digest("SHA-256", bytes);
+  return arrayBufferToHex(digestBuffer);
 }
 
 export class KernelError extends Error {
@@ -182,7 +429,7 @@ class HandleTable {
     this.ownerIndex = new Map();
   }
 
-  create({ ownerId, type, rights, transferable = true }) {
+  create({ ownerId, type, rights, transferable = true, policy = null }) {
     ensureNonEmptyString(ownerId, "ownerId", "E_HANDLE");
     ensureNonEmptyString(type, "type", "E_HANDLE");
     const dedupedRights = uniqueStrings(rights, "rights", "E_HANDLE");
@@ -199,6 +446,7 @@ class HandleTable {
       type,
       rights: new Set(dedupedRights),
       transferable,
+      policy: cloneSerializable(policy),
     };
     this.entries.set(handleId, entry);
     this.addOwnerHandle(ownerId, handleId);
@@ -228,22 +476,28 @@ class HandleTable {
   }
 
   hasRight(ownerId, type, right) {
-    const ownedHandles = this.ownerIndex.get(ownerId);
-    if (!ownedHandles) {
-      return false;
-    }
+    return this.findForOwner(ownerId, { type, right }).length > 0;
+  }
 
-    for (const handleId of ownedHandles) {
+  findForOwner(ownerId, { type = null, right = null } = {}) {
+    const handleIds = Array.from(this.ownerIndex.get(ownerId) ?? []);
+    handleIds.sort((a, b) => a.localeCompare(b));
+
+    const entries = [];
+    for (const handleId of handleIds) {
       const entry = this.entries.get(handleId);
       if (!entry) {
         continue;
       }
-      if (entry.type === type && entry.rights.has(right)) {
-        return true;
+      if (type !== null && entry.type !== type) {
+        continue;
       }
+      if (right !== null && !entry.rights.has(right)) {
+        continue;
+      }
+      entries.push(entry);
     }
-
-    return false;
+    return entries;
   }
 
   transfer(handleId, fromOwnerId, toOwnerId) {
@@ -304,6 +558,7 @@ class HandleTable {
       type: entry.type,
       rights: Array.from(entry.rights).sort(),
       transferable: entry.transferable,
+      policy: cloneSerializable(entry.policy),
     };
   }
 }
@@ -322,27 +577,57 @@ function toArrayBuffer(value) {
 
 function ensureManifest(manifest) {
   if (!isPlainObject(manifest)) {
-    throw new KernelError("E_MANIFEST", "Demo manifest must be an object");
+    throw new KernelError("E_MANIFEST", "Manifest must be an object");
   }
 
   if (typeof manifest.id !== "string" || manifest.id.length === 0) {
-    throw new KernelError("E_MANIFEST", "Demo manifest requires non-empty 'id'");
+    throw new KernelError("E_MANIFEST", "Manifest requires non-empty 'id'");
   }
 
   if (!Array.isArray(manifest.requiredCapabilities)) {
-    throw new KernelError("E_MANIFEST", "Demo manifest requires 'requiredCapabilities' array");
+    throw new KernelError("E_MANIFEST", "Manifest requires 'requiredCapabilities' array");
   }
 
   const requiredCapabilities = uniqueStrings(manifest.requiredCapabilities, "requiredCapabilities", "E_MANIFEST");
   for (const capability of requiredCapabilities) {
-    if (!DEMO_CAPABILITIES.includes(capability)) {
+    if (!SUPPORTED_CAPABILITIES.includes(capability)) {
       throw new KernelError("E_CAPABILITY", `Unsupported capability requested: ${capability}`);
     }
   }
+  const capabilityPolicies = normalizeManifestCapabilityPolicies(manifest, requiredCapabilities);
 
   return {
     ...manifest,
     requiredCapabilities,
+    capabilityPolicies,
+  };
+}
+
+function ensurePackageRef(payload, methodName = "kernel.spawn") {
+  const request = ensurePayloadObject(payload, methodName);
+  if (!isPlainObject(request.packageRef)) {
+    throw new KernelError("E_SPAWN_SOURCE", `${methodName} requires payload.packageRef`);
+  }
+
+  const packageRef = request.packageRef;
+  const channel = ensureNonEmptyString(packageRef.channel, `${methodName} packageRef.channel`, "E_SPAWN_SOURCE");
+  const appId = ensureNonEmptyString(packageRef.appId, `${methodName} packageRef.appId`, "E_SPAWN_SOURCE");
+  const manifestDigest = ensureSha256Digest(
+    packageRef.manifestDigest,
+    `${methodName} packageRef.manifestDigest`,
+    "E_SPAWN_SOURCE",
+  );
+  const moduleDigest = ensureSha256Digest(
+    packageRef.moduleDigest,
+    `${methodName} packageRef.moduleDigest`,
+    "E_SPAWN_SOURCE",
+  );
+
+  return {
+    channel,
+    appId,
+    manifestDigest,
+    moduleDigest,
   };
 }
 
@@ -375,6 +660,20 @@ export class KernelRuntime {
     maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
     maxIpcQueueDepth = DEFAULT_MAX_IPC_QUEUE_DEPTH,
     maxMemoryPages = DEFAULT_MAX_MEMORY_PAGES,
+    maxHttpInflightRequests = DEFAULT_MAX_HTTP_INFLIGHT_REQUESTS,
+    maxHttpRequestBytes = DEFAULT_MAX_HTTP_REQUEST_BYTES,
+    maxHttpResponseBytes = DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+    maxHttpTimeoutMs = DEFAULT_MAX_HTTP_TIMEOUT_MS,
+    maxWsConnections = DEFAULT_MAX_WS_CONNECTIONS,
+    maxWsQueueDepth = DEFAULT_MAX_WS_QUEUE_DEPTH,
+    maxWsMessageBytes = DEFAULT_MAX_WS_MESSAGE_BYTES,
+    maxWsConnectTimeoutMs = DEFAULT_WS_CONNECT_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch,
+    webSocketImpl = globalThis.WebSocket,
+    runtimeUrl = null,
+    storageHost = globalThis,
+    storageNamespace = "web-kernel-storage",
+    storageBackendFactories = null,
   } = {}) {
     if (typeof postMessage !== "function") {
       throw new TypeError("KernelRuntime requires a postMessage function");
@@ -384,10 +683,30 @@ export class KernelRuntime {
     this.maxIpcQueueDepth = ensureNonNegativeInteger(maxIpcQueueDepth, "maxIpcQueueDepth", "E_QUOTA");
     this.maxMemoryPages = ensureNonNegativeInteger(maxMemoryPages, "maxMemoryPages", "E_QUOTA");
     this.maxRequestQueueDepth = ensureNonNegativeInteger(maxQueueDepth, "maxQueueDepth", "E_QUOTA");
+    this.maxHttpInflightRequests = ensurePositiveInteger(
+      maxHttpInflightRequests,
+      "maxHttpInflightRequests",
+      "E_QUOTA",
+    );
+    this.maxHttpRequestBytes = ensurePositiveInteger(maxHttpRequestBytes, "maxHttpRequestBytes", "E_QUOTA");
+    this.maxHttpResponseBytes = ensurePositiveInteger(maxHttpResponseBytes, "maxHttpResponseBytes", "E_QUOTA");
+    this.maxHttpTimeoutMs = ensurePositiveInteger(maxHttpTimeoutMs, "maxHttpTimeoutMs", "E_QUOTA");
+    this.maxWsConnections = ensurePositiveInteger(maxWsConnections, "maxWsConnections", "E_QUOTA");
+    this.maxWsQueueDepth = ensurePositiveInteger(maxWsQueueDepth, "maxWsQueueDepth", "E_QUOTA");
+    this.maxWsMessageBytes = ensurePositiveInteger(maxWsMessageBytes, "maxWsMessageBytes", "E_QUOTA");
+    this.maxWsConnectTimeoutMs = ensurePositiveInteger(maxWsConnectTimeoutMs, "maxWsConnectTimeoutMs", "E_QUOTA");
 
     this.postMessage = postMessage;
     this.failBoot = failBoot;
     this.bootSessionId = `boot-${Date.now()}`;
+    this.fetchImpl = typeof fetchImpl === "function" ? fetchImpl : null;
+    this.webSocketImpl = typeof webSocketImpl === "function" ? webSocketImpl : null;
+    this.runtimeUrl =
+      typeof runtimeUrl === "string" && runtimeUrl.length > 0
+        ? runtimeUrl
+        : typeof globalThis?.location?.href === "string"
+          ? globalThis.location.href
+          : "https://kernel.invalid/worker/kernel.worker.js";
     this.bootAcknowledged = false;
     this.started = false;
     this.instanceCounter = 1;
@@ -415,6 +734,39 @@ export class KernelRuntime {
       (requestEnvelope) => this.processRequest(requestEnvelope),
       this.maxRequestQueueDepth,
     );
+    this.httpInflightByInstance = new Map();
+    this.activeHttpRequests = 0;
+    this.wsConnectionCounter = 1;
+    this.wsConnections = new Map();
+    this.wsConnectionsByInstance = new Map();
+    this.netCounters = {
+      httpStarted: 0,
+      httpSucceeded: 0,
+      httpFailed: 0,
+      wsConnectStarted: 0,
+      wsConnectSucceeded: 0,
+      wsConnectFailed: 0,
+      wsMessagesSent: 0,
+      wsMessagesReceived: 0,
+      bytesHttpSent: 0,
+      bytesHttpReceived: 0,
+      bytesWsSent: 0,
+      bytesWsReceived: 0,
+      policyRejected: 0,
+      quotaRejected: 0,
+      capabilityRejected: 0,
+    };
+
+    this.storage = new StorageController({
+      host: storageHost,
+      namespace: storageNamespace,
+      backendFactories: storageBackendFactories,
+      onLog: (eventPayload) => {
+        this.emitEvent("runtime.storage", eventPayload);
+      },
+    });
+    this.storageInitPromise = null;
+    this.persistenceInitPromise = null;
   }
 
   start() {
@@ -428,6 +780,12 @@ export class KernelRuntime {
         throw new KernelError("E_BOOT", "Boot failed due to failBoot flag");
       }
 
+      void this.ensureStorageInitialized().catch((error) => {
+        this.emitWorkerError(normalizeKernelError(error));
+      });
+      void this.ensurePersistenceAttempted().catch((error) => {
+        this.emitWorkerError(normalizeKernelError(error));
+      });
       this.emitEvent("worker.ready", {
         protocol: "phase0.v1",
         bootSessionId: this.bootSessionId,
@@ -435,6 +793,216 @@ export class KernelRuntime {
     } catch (error) {
       this.emitWorkerError(normalizeKernelError(error));
     }
+  }
+
+  async ensureStorageInitialized() {
+    if (!this.storageInitPromise) {
+      this.storageInitPromise = this.storage.initialize().catch((error) => {
+        throw new KernelError("E_STORAGE", "Storage initialization failed", normalizeKernelError(error));
+      });
+    }
+    return this.storageInitPromise;
+  }
+
+  async ensurePersistenceAttempted() {
+    if (!this.persistenceInitPromise) {
+      this.persistenceInitPromise = (async () => {
+        await this.ensureStorageInitialized();
+        return this.storage.requestPersistentStorage();
+      })();
+    }
+    return this.persistenceInitPromise;
+  }
+
+  resolveRuntimeUrl(rawUrl, fieldName = "url", code = "E_PACKAGE_POINTER") {
+    const value = ensureUrlString(rawUrl, fieldName, code);
+    try {
+      return new URL(value, this.runtimeUrl).toString();
+    } catch (error) {
+      throw new KernelError(code, `${fieldName} is not a valid URL`, normalizeKernelError(error));
+    }
+  }
+
+  defaultChannelPointerUrl(channel) {
+    return this.resolveRuntimeUrl(`../channels/${channel}.json`, "channel pointer URL", "E_PACKAGE_POINTER");
+  }
+
+  ensureFetchAvailable() {
+    if (!this.fetchImpl) {
+      throw new KernelError("E_PACKAGE_FETCH", "Fetch API is unavailable in this runtime");
+    }
+    return this.fetchImpl;
+  }
+
+  ensureWebSocketAvailable() {
+    if (!this.webSocketImpl) {
+      throw new KernelError("E_NET_UNAVAILABLE", "WebSocket API is unavailable in this runtime");
+    }
+    return this.webSocketImpl;
+  }
+
+  async fetchJson(url, { cache = "no-store", label = "resource" } = {}) {
+    const fetchImpl = this.ensureFetchAvailable();
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "GET",
+        cache,
+      });
+    } catch (error) {
+      throw new KernelError(
+        "E_PACKAGE_FETCH",
+        `Failed to fetch ${label}: ${normalizeError(error).message}`,
+        normalizeKernelError(error),
+      );
+    }
+
+    if (!response.ok) {
+      throw new KernelError("E_PACKAGE_FETCH", `Failed to fetch ${label}: HTTP ${response.status}`, {
+        url,
+        status: response.status,
+      });
+    }
+
+    try {
+      return await response.json();
+    } catch (error) {
+      throw new KernelError(
+        "E_PACKAGE_POINTER",
+        `${label} is not valid JSON: ${normalizeError(error).message}`,
+        normalizeKernelError(error),
+      );
+    }
+  }
+
+  async fetchBytes(url, { cache = "no-store", label = "artifact" } = {}) {
+    const fetchImpl = this.ensureFetchAvailable();
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "GET",
+        cache,
+      });
+    } catch (error) {
+      throw new KernelError(
+        "E_PACKAGE_FETCH",
+        `Failed to fetch ${label}: ${normalizeError(error).message}`,
+        normalizeKernelError(error),
+      );
+    }
+
+    if (!response.ok) {
+      throw new KernelError("E_PACKAGE_FETCH", `Failed to fetch ${label}: HTTP ${response.status}`, {
+        url,
+        status: response.status,
+      });
+    }
+
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes;
+  }
+
+  async verifyArtifactDigest({ bytes, expectedDigest, label, metadata = null }) {
+    const actualDigest = await sha256DigestHex(bytes);
+    if (actualDigest !== expectedDigest) {
+      const details = {
+        expectedDigest: `${SHA256_PREFIX}${expectedDigest}`,
+        actualDigest: `${SHA256_PREFIX}${actualDigest}`,
+        ...metadata,
+      };
+      this.emitPackageEvent("package.verify.failed", {
+        artifact: label,
+        ...details,
+      });
+      throw new KernelError("E_VERIFY", `${label} digest mismatch`, details);
+    }
+    return actualDigest;
+  }
+
+  resolvePackageRequest(payload, methodName) {
+    const request = payload === undefined || payload === null ? {} : ensurePayloadObject(payload, methodName);
+    const channel = ensureChannelName(request.channel ?? DEFAULT_CHANNEL, `${methodName} channel`, "E_PACKAGE_POINTER");
+    const appId = ensureNonEmptyString(request.appId ?? DEFAULT_APP_ID, `${methodName} appId`, "E_PACKAGE_POINTER");
+    const pointerUrl = this.resolveRuntimeUrl(
+      request.pointerUrl ?? this.defaultChannelPointerUrl(channel),
+      `${methodName} pointerUrl`,
+      "E_PACKAGE_POINTER",
+    );
+    return {
+      channel,
+      appId,
+      pointerUrl,
+    };
+  }
+
+  normalizeResolvedPackage(pointer, { channel, appId, pointerUrl }) {
+    if (!isPlainObject(pointer)) {
+      throw new KernelError("E_PACKAGE_POINTER", "Channel pointer must be a JSON object");
+    }
+    if (pointer.schema !== CHANNEL_POINTER_SCHEMA) {
+      throw new KernelError("E_PACKAGE_POINTER", `Unsupported pointer schema: ${String(pointer.schema)}`);
+    }
+
+    const pointerChannel = ensureChannelName(pointer.channel, "pointer channel", "E_PACKAGE_POINTER");
+    if (pointerChannel !== channel) {
+      throw new KernelError("E_PACKAGE_POINTER", "Pointer channel does not match request", {
+        expectedChannel: channel,
+        actualChannel: pointerChannel,
+      });
+    }
+
+    if (!isPlainObject(pointer.apps)) {
+      throw new KernelError("E_PACKAGE_POINTER", "Pointer apps map must be an object");
+    }
+
+    const appEntry = pointer.apps[appId];
+    if (!isPlainObject(appEntry)) {
+      throw new KernelError("E_PACKAGE_POINTER", `Pointer does not contain app '${appId}'`);
+    }
+
+    if (!isPlainObject(appEntry.manifest)) {
+      throw new KernelError("E_PACKAGE_POINTER", "Pointer app manifest descriptor is required");
+    }
+    if (!isPlainObject(appEntry.module)) {
+      throw new KernelError("E_PACKAGE_POINTER", "Pointer app module descriptor is required");
+    }
+
+    const manifestDigest = ensureSha256Digest(
+      appEntry.manifest.digest,
+      "pointer app manifest digest",
+      "E_PACKAGE_POINTER",
+    );
+    const moduleDigest = ensureSha256Digest(appEntry.module.digest, "pointer app module digest", "E_PACKAGE_POINTER");
+    const manifestUrlRaw = ensureUrlString(appEntry.manifest.url, "pointer app manifest url", "E_PACKAGE_POINTER");
+    const moduleUrlRaw = ensureUrlString(appEntry.module.url, "pointer app module url", "E_PACKAGE_POINTER");
+    let manifestUrl;
+    let moduleUrl;
+    try {
+      manifestUrl = new URL(manifestUrlRaw, pointerUrl).toString();
+      moduleUrl = new URL(moduleUrlRaw, pointerUrl).toString();
+    } catch (error) {
+      throw new KernelError("E_PACKAGE_POINTER", "Pointer artifact URL is invalid", normalizeKernelError(error));
+    }
+
+    return {
+      channel,
+      appId,
+      pointerUrl,
+      manifestDigest,
+      moduleDigest,
+      manifestUrl,
+      moduleUrl,
+      updatedAt: typeof pointer.updatedAt === "string" ? pointer.updatedAt : null,
+    };
+  }
+
+  async resolvePackage(payload, methodName = "kernel.package.resolve") {
+    const request = this.resolvePackageRequest(payload, methodName);
+    const pointer = await this.fetchJson(request.pointerUrl, {
+      cache: "no-store",
+      label: "channel pointer",
+    });
+    return this.normalizeResolvedPackage(pointer, request);
   }
 
   async handleEnvelope(incomingEnvelope) {
@@ -480,6 +1048,15 @@ export class KernelRuntime {
     switch (method) {
       case "worker.ack":
         return this.handleWorkerAck(payload, from);
+      case "kernel.package.resolve":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handlePackageResolve(payload);
+      case "kernel.package.install":
+        this.assertPrincipalRight(from, "proc", "spawn", method);
+        return this.handlePackageInstall(payload);
+      case "kernel.packages.list":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handlePackagesList();
       case "kernel.spawn":
         this.assertPrincipalRight(from, "proc", "spawn", method);
         return this.handleSpawn(payload);
@@ -490,8 +1067,20 @@ export class KernelRuntime {
         this.assertPrincipalRight(from, "proc", "inspect", method);
         return this.handlePing(payload);
       case "kernel.app.net.request":
+        return this.handleLegacyNetRequest(payload, from);
+      case "kernel.net.http.request":
+        return this.handleNetHttpRequest(payload, from);
+      case "kernel.net.ws.connect":
+        return this.handleNetWsConnect(payload, from);
+      case "kernel.net.ws.send":
+        return this.handleNetWsSend(payload, from);
+      case "kernel.net.ws.recv":
+        return this.handleNetWsRecv(payload, from);
+      case "kernel.net.ws.close":
+        return this.handleNetWsClose(payload, from);
+      case "kernel.net.state":
         this.assertPrincipalRight(from, "proc", "inspect", method);
-        return this.handleNetRequest(payload);
+        return this.handleNetState();
       case "kernel.instances.list":
         this.assertPrincipalRight(from, "proc", "list", method);
         return this.handleListInstances();
@@ -502,6 +1091,37 @@ export class KernelRuntime {
         return this.handleIpcSend(payload, from);
       case "kernel.ipc.recv":
         return this.handleIpcRecv(payload, from);
+      case "kernel.fs.open":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsOpen(payload);
+      case "kernel.fs.read":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsRead(payload);
+      case "kernel.fs.write":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsWrite(payload);
+      case "kernel.fs.list":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsList(payload);
+      case "kernel.fs.rename":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsRename(payload);
+      case "kernel.fs.stat":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsStat(payload);
+      case "kernel.fs.delete":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleFsDelete(payload);
+      case "kernel.storage.state":
+      case "kernel.storage.persistence.status":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleStorageState();
+      case "kernel.data.export":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleDataExport();
+      case "kernel.data.import":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleDataImport(payload);
       default:
         throw new KernelError("E_METHOD", `Unsupported IPC method: ${method}`);
     }
@@ -521,13 +1141,217 @@ export class KernelRuntime {
     };
   }
 
-  async handleSpawn(payload) {
-    if (!isPlainObject(payload)) {
-      throw new KernelError("E_SPAWN", "kernel.spawn payload must be an object");
+  async handlePackageResolve(payload) {
+    const resolved = await this.resolvePackage(payload, "kernel.package.resolve");
+    return {
+      ...resolved,
+      packageRef: {
+        channel: resolved.channel,
+        appId: resolved.appId,
+        manifestDigest: resolved.manifestDigest,
+        moduleDigest: resolved.moduleDigest,
+      },
+      cachePlan: {
+        immutableUrls: [resolved.manifestUrl, resolved.moduleUrl],
+        mutableUrls: [resolved.pointerUrl],
+      },
+    };
+  }
+
+  async handlePackageInstall(payload) {
+    let resolved = null;
+    try {
+      await this.ensureStorageInitialized();
+      resolved = await this.resolvePackage(payload, "kernel.package.install");
+
+      const manifestBytes = await this.fetchBytes(resolved.manifestUrl, {
+        cache: "no-store",
+        label: "package manifest",
+      });
+      const moduleBytes = await this.fetchBytes(resolved.moduleUrl, {
+        cache: "no-store",
+        label: "package module",
+      });
+
+      await this.verifyArtifactDigest({
+        bytes: manifestBytes,
+        expectedDigest: resolved.manifestDigest,
+        label: "manifest",
+        metadata: {
+          appId: resolved.appId,
+          channel: resolved.channel,
+          sourceUrl: resolved.manifestUrl,
+        },
+      });
+      await this.verifyArtifactDigest({
+        bytes: moduleBytes,
+        expectedDigest: resolved.moduleDigest,
+        label: "module",
+        metadata: {
+          appId: resolved.appId,
+          channel: resolved.channel,
+          sourceUrl: resolved.moduleUrl,
+        },
+      });
+
+      let manifest;
+      try {
+        manifest = JSON.parse(TEXT_DECODER.decode(manifestBytes));
+      } catch (error) {
+        throw new KernelError("E_MANIFEST", "Manifest payload is not valid JSON", normalizeKernelError(error));
+      }
+      const validatedManifest = ensureManifest(manifest);
+      if (validatedManifest.id !== resolved.appId) {
+        throw new KernelError("E_MANIFEST", "Manifest app id does not match pointer entry", {
+          expectedAppId: resolved.appId,
+          manifestAppId: validatedManifest.id,
+        });
+      }
+
+      const installResult = await this.storage.installPackageArtifacts({
+        channel: resolved.channel,
+        appId: resolved.appId,
+        pointerUrl: resolved.pointerUrl,
+        manifestUrl: resolved.manifestUrl,
+        moduleUrl: resolved.moduleUrl,
+        artifacts: [
+          {
+            kind: "manifest",
+            digest: resolved.manifestDigest,
+            bytes: manifestBytes,
+            sourceUrl: resolved.manifestUrl,
+          },
+          {
+            kind: "module",
+            digest: resolved.moduleDigest,
+            bytes: moduleBytes,
+            sourceUrl: resolved.moduleUrl,
+          },
+        ],
+      });
+
+      this.emitPackageEvent("package.install.complete", {
+        appId: resolved.appId,
+        channel: resolved.channel,
+        manifestDigest: `${SHA256_PREFIX}${resolved.manifestDigest}`,
+        moduleDigest: `${SHA256_PREFIX}${resolved.moduleDigest}`,
+        reusedAll: installResult.reusedAll,
+        persisted: installResult.persisted,
+      });
+
+      return {
+        ...resolved,
+        packageRef: {
+          channel: resolved.channel,
+          appId: resolved.appId,
+          manifestDigest: resolved.manifestDigest,
+          moduleDigest: resolved.moduleDigest,
+        },
+        install: installResult.install,
+        artifacts: installResult.artifacts,
+        reusedAll: installResult.reusedAll,
+        persisted: installResult.persisted,
+        cachePlan: {
+          immutableUrls: [resolved.manifestUrl, resolved.moduleUrl],
+          mutableUrls: [resolved.pointerUrl],
+        },
+      };
+    } catch (error) {
+      const normalized = normalizeKernelError(error);
+      this.emitPackageEvent("package.install.failed", {
+        appId: resolved?.appId ?? null,
+        channel: resolved?.channel ?? null,
+        code: normalized.code,
+        message: normalized.message,
+      });
+      throw error;
+    }
+  }
+
+  async handlePackagesList() {
+    await this.ensureStorageInitialized();
+    return this.storage.listPackageInstalls();
+  }
+
+  async loadInstalledPackage(packageRef, methodName = "kernel.spawn") {
+    await this.ensureStorageInitialized();
+    const installRecord = await this.storage.getInstalledPackage(packageRef.channel, packageRef.appId);
+    if (!installRecord) {
+      throw new KernelError("E_PACKAGE_NOT_INSTALLED", `${methodName} package is not installed`, {
+        channel: packageRef.channel,
+        appId: packageRef.appId,
+      });
     }
 
-    const manifest = ensureManifest(payload.manifest);
-    const wasmBytes = toArrayBuffer(payload.wasmBytes);
+    if (
+      installRecord.manifestDigest !== packageRef.manifestDigest ||
+      installRecord.moduleDigest !== packageRef.moduleDigest
+    ) {
+      throw new KernelError("E_PACKAGE_NOT_INSTALLED", `${methodName} package digest reference mismatch`, {
+        channel: packageRef.channel,
+        appId: packageRef.appId,
+        expectedManifestDigest: `${SHA256_PREFIX}${installRecord.manifestDigest}`,
+        expectedModuleDigest: `${SHA256_PREFIX}${installRecord.moduleDigest}`,
+        requestedManifestDigest: `${SHA256_PREFIX}${packageRef.manifestDigest}`,
+        requestedModuleDigest: `${SHA256_PREFIX}${packageRef.moduleDigest}`,
+      });
+    }
+
+    const manifestArtifact = await this.storage.readPackageArtifact({
+      kind: "manifest",
+      digest: installRecord.manifestDigest,
+    });
+    const moduleArtifact = await this.storage.readPackageArtifact({
+      kind: "module",
+      digest: installRecord.moduleDigest,
+    });
+
+    await this.verifyArtifactDigest({
+      bytes: manifestArtifact.bytes,
+      expectedDigest: installRecord.manifestDigest,
+      label: "installed manifest",
+      metadata: {
+        appId: packageRef.appId,
+        channel: packageRef.channel,
+      },
+    });
+    await this.verifyArtifactDigest({
+      bytes: moduleArtifact.bytes,
+      expectedDigest: installRecord.moduleDigest,
+      label: "installed module",
+      metadata: {
+        appId: packageRef.appId,
+        channel: packageRef.channel,
+      },
+    });
+
+    let manifest;
+    try {
+      manifest = JSON.parse(TEXT_DECODER.decode(manifestArtifact.bytes));
+    } catch (error) {
+      throw new KernelError("E_MANIFEST", "Installed manifest is not valid JSON", normalizeKernelError(error));
+    }
+
+    const validatedManifest = ensureManifest(manifest);
+    if (validatedManifest.id !== packageRef.appId) {
+      throw new KernelError("E_MANIFEST", "Installed manifest id does not match packageRef appId", {
+        expectedAppId: packageRef.appId,
+        manifestAppId: validatedManifest.id,
+      });
+    }
+
+    return {
+      installRecord,
+      manifest: validatedManifest,
+      wasmBytes: toArrayBuffer(moduleArtifact.bytes),
+    };
+  }
+
+  async handleSpawn(payload) {
+    const packageRef = ensurePackageRef(payload, "kernel.spawn");
+    const loadedPackage = await this.loadInstalledPackage(packageRef, "kernel.spawn");
+    const manifest = loadedPackage.manifest;
+    const wasmBytes = loadedPackage.wasmBytes;
     const memoryPages = resolveRequestedMemoryPages(payload, manifest);
 
     const usedMemoryPages = this.getUsedMemoryPages();
@@ -548,7 +1372,7 @@ export class KernelRuntime {
     const instanceId = `app-${this.instanceCounter}`;
     this.instanceCounter += 1;
 
-    const grantedCapabilities = DEMO_CAPABILITIES.filter((capability) =>
+    const grantedCapabilities = SUPPORTED_CAPABILITIES.filter((capability) =>
       manifest.requiredCapabilities.includes(capability),
     );
 
@@ -579,12 +1403,36 @@ export class KernelRuntime {
         transferable: true,
       });
     }
+    if (grantedCapabilities.includes("net:http")) {
+      this.handleTable.create({
+        ownerId: instanceId,
+        type: "net:http",
+        rights: HANDLE_RIGHTS["net:http"],
+        transferable: false,
+        policy: manifest.capabilityPolicies["net:http"] ?? null,
+      });
+    }
+    if (grantedCapabilities.includes("net:ws")) {
+      this.handleTable.create({
+        ownerId: instanceId,
+        type: "net:ws",
+        rights: HANDLE_RIGHTS["net:ws"],
+        transferable: false,
+        policy: manifest.capabilityPolicies["net:ws"] ?? null,
+      });
+    }
 
     this.emitLifecycle(instanceId, instance.status);
     this.emitLog(instanceId, "info", "demo app spawned", {
       appId: manifest.id,
       capabilities: grantedCapabilities,
       memoryPages,
+      packageRef: {
+        channel: packageRef.channel,
+        appId: packageRef.appId,
+        manifestDigest: `${SHA256_PREFIX}${packageRef.manifestDigest}`,
+        moduleDigest: `${SHA256_PREFIX}${packageRef.moduleDigest}`,
+      },
     });
 
     return {
@@ -594,6 +1442,12 @@ export class KernelRuntime {
       capabilities: grantedCapabilities,
       memoryPages,
       handles: this.handleTable.listForOwner(instanceId),
+      packageRef: {
+        channel: packageRef.channel,
+        appId: packageRef.appId,
+        manifestDigest: packageRef.manifestDigest,
+        moduleDigest: packageRef.moduleDigest,
+      },
     };
   }
 
@@ -631,26 +1485,918 @@ export class KernelRuntime {
     };
   }
 
-  handleNetRequest(payload) {
-    if (!isPlainObject(payload)) {
-      throw new KernelError("E_CAPABILITY", "network request denied: invalid payload");
+  incrementNetCounter(counterKey, amount = 1) {
+    this.netCounters[counterKey] = (this.netCounters[counterKey] ?? 0) + amount;
+  }
+
+  getEffectiveLimit(globalLimit, policyLimit) {
+    if (policyLimit === null || policyLimit === undefined) {
+      return globalLimit;
+    }
+    return Math.min(globalLimit, policyLimit);
+  }
+
+  getInstanceHttpInflight(instanceId) {
+    return this.httpInflightByInstance.get(instanceId) ?? 0;
+  }
+
+  adjustInstanceHttpInflight(instanceId, delta) {
+    const next = this.getInstanceHttpInflight(instanceId) + delta;
+    if (next <= 0) {
+      this.httpInflightByInstance.delete(instanceId);
+      return 0;
+    }
+    this.httpInflightByInstance.set(instanceId, next);
+    return next;
+  }
+
+  getInstanceSocketCount(instanceId) {
+    return (this.wsConnectionsByInstance.get(instanceId) ?? new Set()).size;
+  }
+
+  normalizeRequestHeaders(rawHeaders, methodName) {
+    if (rawHeaders === undefined || rawHeaders === null) {
+      return {};
+    }
+    if (!isPlainObject(rawHeaders)) {
+      throw new KernelError("E_NET_REQUEST", `${methodName} headers must be an object`);
     }
 
-    const instanceId = payload.instanceId;
-    if (typeof instanceId !== "string" || instanceId.length === 0) {
-      throw new KernelError("E_CAPABILITY", "network request denied: missing instanceId");
+    const normalized = {};
+    for (const [rawName, rawValue] of Object.entries(rawHeaders)) {
+      const headerName = ensureHeaderName(rawName, `${methodName} headers name`, "E_NET_REQUEST");
+      if (typeof rawValue !== "string") {
+        throw new KernelError("E_NET_REQUEST", `${methodName} header '${headerName}' value must be a string`);
+      }
+      normalized[headerName] = rawValue;
+    }
+    return normalized;
+  }
+
+  normalizeNetBody(bodyValue, encoding, methodName) {
+    if (bodyValue === undefined || bodyValue === null) {
+      return null;
+    }
+    if (typeof bodyValue === "string") {
+      try {
+        return encodeStringData(bodyValue, encoding);
+      } catch (error) {
+        throw new KernelError("E_NET_REQUEST", `${methodName} body encoding is invalid`, normalizeKernelError(error));
+      }
+    }
+    if (bodyValue instanceof ArrayBuffer) {
+      return new Uint8Array(bodyValue);
+    }
+    if (ArrayBuffer.isView(bodyValue)) {
+      return new Uint8Array(bodyValue.buffer.slice(bodyValue.byteOffset, bodyValue.byteOffset + bodyValue.byteLength));
+    }
+    throw new KernelError("E_NET_REQUEST", `${methodName} body must be string, ArrayBuffer, or TypedArray`);
+  }
+
+  parseNetUrl(rawUrl, methodName, protocols) {
+    const value = ensureNonEmptyString(rawUrl, `${methodName} url`, "E_NET_REQUEST");
+    let parsed;
+    try {
+      parsed = new URL(value);
+    } catch (error) {
+      throw new KernelError("E_NET_REQUEST", `${methodName} url must be valid`, normalizeKernelError(error));
+    }
+    if (!protocols.includes(parsed.protocol)) {
+      throw new KernelError("E_NET_POLICY", `${methodName} protocol is denied`, {
+        protocol: parsed.protocol,
+        allowedProtocols: protocols,
+      });
+    }
+    return parsed;
+  }
+
+  resolveNetCaller(payload, callerId, methodName) {
+    const request = ensurePayloadObject(payload, methodName);
+    const instanceId = ensureNonEmptyString(request.instanceId, `${methodName} instanceId`, "E_NET_REQUEST");
+    if (callerId !== instanceId) {
+      this.assertPrincipalRight(callerId, "proc", "proxy", methodName);
+    }
+    const instance = this.requirePrincipal(instanceId, methodName);
+    this.assertPrincipalRunning(instance, methodName);
+    return {
+      request,
+      instanceId,
+      instance,
+    };
+  }
+
+  requireCapabilityHandle(instanceId, type, right, methodName) {
+    const entries = this.handleTable.findForOwner(instanceId, { type, right });
+    if (entries.length === 0) {
+      this.incrementNetCounter("capabilityRejected");
+      throw new KernelError("E_CAPABILITY", `${methodName} denied: ${instanceId} lacks ${type}:${right}`);
+    }
+    return entries[0];
+  }
+
+  assertHttpPolicyAllowed(policy, request, methodName) {
+    if (!isPlainObject(policy)) {
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: missing HTTP policy`);
     }
 
-    const instance = this.instances.get(instanceId);
-    if (!instance) {
-      throw new KernelError("E_NO_INSTANCE", `Unknown instance id: ${instanceId}`);
+    const targetUrl = this.parseNetUrl(request.url, methodName, ["http:", "https:"]);
+    if (!policy.allowedOrigins.includes(targetUrl.origin)) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: origin is not allowed`, {
+        origin: targetUrl.origin,
+        allowedOrigins: policy.allowedOrigins,
+      });
     }
 
-    if (!this.hasPrincipalRight(instanceId, "net", "request")) {
-      throw new KernelError("E_CAPABILITY", "network request denied: instance lacks net capability");
+    if (!policy.allowedMethods.includes(request.method)) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: method is not allowed`, {
+        method: request.method,
+        allowedMethods: policy.allowedMethods,
+      });
     }
 
-    return { ok: true };
+    if (!policy.allowedPathPrefixes.some((prefix) => targetUrl.pathname.startsWith(prefix))) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: path is not allowed`, {
+        path: targetUrl.pathname,
+        allowedPathPrefixes: policy.allowedPathPrefixes,
+      });
+    }
+
+    for (const headerName of Object.keys(request.headers)) {
+      if (!policy.allowedHeaders.includes(headerName)) {
+        this.incrementNetCounter("policyRejected");
+        throw new KernelError("E_NET_POLICY", `${methodName} denied: header '${headerName}' is not allowed`, {
+          header: headerName,
+          allowedHeaders: policy.allowedHeaders,
+        });
+      }
+    }
+
+    return targetUrl;
+  }
+
+  normalizeResponseHeaders(headersValue) {
+    const normalized = {};
+    if (!headersValue) {
+      return normalized;
+    }
+    if (typeof headersValue.forEach === "function") {
+      headersValue.forEach((value, key) => {
+        normalized[String(key).toLowerCase()] = String(value);
+      });
+      return normalized;
+    }
+    if (isPlainObject(headersValue)) {
+      for (const [key, value] of Object.entries(headersValue)) {
+        normalized[String(key).toLowerCase()] = String(value);
+      }
+    }
+    return normalized;
+  }
+
+  async handleLegacyNetRequest(payload, callerId) {
+    const request = ensurePayloadObject(payload, "kernel.app.net.request");
+    return this.handleNetHttpRequest(
+      {
+        ...request,
+        method: request.method ?? "GET",
+      },
+      callerId,
+      "kernel.app.net.request",
+    );
+  }
+
+  async handleNetHttpRequest(payload, callerId, methodName = "kernel.net.http.request") {
+    const caller = this.resolveNetCaller(payload, callerId, methodName);
+    const request = caller.request;
+    const instanceId = caller.instanceId;
+    const handle = this.requireCapabilityHandle(instanceId, "net:http", "request", methodName);
+    const policy = handle.policy;
+    if (!isPlainObject(policy)) {
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: missing HTTP policy`);
+    }
+
+    const method = ensureHttpMethod(request.method ?? "GET", `${methodName} method`, "E_NET_REQUEST");
+    const headers = this.normalizeRequestHeaders(request.headers, methodName);
+    const bodyEncoding = this.resolveFsEncoding(request.bodyEncoding ?? "utf8", `${methodName} bodyEncoding`);
+    const bodyBytes = this.normalizeNetBody(request.body, bodyEncoding, methodName);
+    if ((method === "GET" || method === "HEAD") && bodyBytes && bodyBytes.byteLength > 0) {
+      throw new KernelError("E_NET_REQUEST", `${methodName} ${method} requests cannot include a body`);
+    }
+
+    const requestTimeoutMs =
+      request.timeoutMs === undefined || request.timeoutMs === null
+        ? null
+        : ensurePositiveInteger(request.timeoutMs, `${methodName} timeoutMs`, "E_NET_REQUEST");
+    const responseEncoding = this.resolveFsEncoding(request.responseEncoding ?? "utf8", `${methodName} responseEncoding`);
+
+    const requestShape = {
+      instanceId,
+      url: ensureNonEmptyString(request.url, `${methodName} url`, "E_NET_REQUEST"),
+      method,
+      headers,
+      timeoutMs: requestTimeoutMs,
+    };
+    const targetUrl = this.assertHttpPolicyAllowed(policy, requestShape, methodName);
+
+    const maxRequestBytes = this.getEffectiveLimit(this.maxHttpRequestBytes, policy.maxRequestBytes);
+    const requestByteLength = bodyBytes?.byteLength ?? 0;
+    if (requestByteLength > maxRequestBytes) {
+      this.incrementNetCounter("quotaRejected");
+      throw new KernelError("E_NET_QUOTA", `${methodName} request body exceeds limit`, {
+        actualBytes: requestByteLength,
+        maxRequestBytes,
+      });
+    }
+
+    const maxResponseBytes = this.getEffectiveLimit(this.maxHttpResponseBytes, policy.maxResponseBytes);
+    const maxTimeoutMs = this.getEffectiveLimit(this.maxHttpTimeoutMs, policy.maxTimeoutMs);
+    if (requestTimeoutMs !== null && requestTimeoutMs > maxTimeoutMs) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} timeout exceeds policy limit`, {
+        timeoutMs: requestTimeoutMs,
+        maxTimeoutMs,
+      });
+    }
+    const effectiveTimeoutMs = requestTimeoutMs ?? maxTimeoutMs;
+
+    if (this.activeHttpRequests >= this.maxHttpInflightRequests) {
+      this.incrementNetCounter("quotaRejected");
+      throw new KernelError("E_NET_QUOTA", `${methodName} inflight HTTP request limit exceeded`, {
+        maxHttpInflightRequests: this.maxHttpInflightRequests,
+      });
+    }
+
+    const fetchImpl = this.ensureFetchAvailable();
+    this.activeHttpRequests += 1;
+    this.adjustInstanceHttpInflight(instanceId, 1);
+    this.incrementNetCounter("httpStarted");
+    this.incrementNetCounter("bytesHttpSent", requestByteLength);
+    const startedAt = Date.now();
+    this.emitNetEvent("http.request.start", {
+      instanceId,
+      method,
+      url: targetUrl.toString(),
+      timeoutMs: effectiveTimeoutMs,
+      requestBytes: requestByteLength,
+    });
+
+    let timeoutId = null;
+    let didTimeout = false;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (controller && effectiveTimeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        didTimeout = true;
+        controller.abort();
+      }, effectiveTimeoutMs);
+    }
+
+    try {
+      let response;
+      try {
+        response = await fetchImpl(targetUrl.toString(), {
+          method,
+          headers,
+          body: bodyBytes ?? undefined,
+          signal: controller?.signal,
+          cache: "no-store",
+        });
+      } catch (error) {
+        const isAbortError =
+          Boolean(error) &&
+          typeof error === "object" &&
+          (error.name === "AbortError" || error.code === "ABORT_ERR");
+        if (didTimeout || isAbortError) {
+          throw new KernelError("E_NET_TIMEOUT", `${methodName} request timed out`, {
+            timeoutMs: effectiveTimeoutMs,
+          });
+        }
+        throw new KernelError("E_NET_FETCH", `${methodName} fetch failed: ${normalizeError(error).message}`, normalizeKernelError(error));
+      }
+
+      const status = Number.isInteger(response.status) ? response.status : 0;
+      const responseHeaders = this.normalizeResponseHeaders(response.headers);
+      const responseBytes = new Uint8Array(await response.arrayBuffer());
+      if (responseBytes.byteLength > maxResponseBytes) {
+        this.incrementNetCounter("quotaRejected");
+        throw new KernelError("E_NET_QUOTA", `${methodName} response exceeds limit`, {
+          actualBytes: responseBytes.byteLength,
+          maxResponseBytes,
+        });
+      }
+
+      this.incrementNetCounter("httpSucceeded");
+      this.incrementNetCounter("bytesHttpReceived", responseBytes.byteLength);
+      this.emitNetEvent("http.request.success", {
+        instanceId,
+        method,
+        url: targetUrl.toString(),
+        status,
+        durationMs: Date.now() - startedAt,
+        responseBytes: responseBytes.byteLength,
+      });
+
+      return {
+        instanceId,
+        method,
+        url: targetUrl.toString(),
+        status,
+        ok: Boolean(response.ok),
+        headers: responseHeaders,
+        body: {
+          encoding: responseEncoding,
+          data: decodeBytesData(responseBytes, responseEncoding),
+          byteLength: responseBytes.byteLength,
+        },
+      };
+    } catch (error) {
+      this.incrementNetCounter("httpFailed");
+      const normalized = normalizeKernelError(error);
+      this.emitNetEvent("http.request.error", {
+        instanceId,
+        method,
+        url: targetUrl.toString(),
+        code: normalized.code,
+        message: normalized.message,
+        durationMs: Date.now() - startedAt,
+      });
+      throw error;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      this.activeHttpRequests = Math.max(0, this.activeHttpRequests - 1);
+      this.adjustInstanceHttpInflight(instanceId, -1);
+    }
+  }
+
+  normalizeWsProtocols(rawProtocols, methodName) {
+    if (rawProtocols === undefined || rawProtocols === null) {
+      return [];
+    }
+    if (typeof rawProtocols === "string") {
+      return [ensureWebSocketProtocol(rawProtocols, `${methodName} protocols`, "E_NET_REQUEST")];
+    }
+    if (!Array.isArray(rawProtocols)) {
+      throw new KernelError("E_NET_REQUEST", `${methodName} protocols must be a string or array`);
+    }
+    return uniqueStrings(rawProtocols, `${methodName} protocols`, "E_NET_REQUEST").map((protocol, index) =>
+      ensureWebSocketProtocol(protocol, `${methodName} protocols[${index}]`, "E_NET_REQUEST"),
+    );
+  }
+
+  assertWsPolicyAllowed(policy, request, methodName) {
+    if (!isPlainObject(policy)) {
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: missing WebSocket policy`);
+    }
+    const targetUrl = this.parseNetUrl(request.url, methodName, ["ws:", "wss:"]);
+    if (!policy.allowedOrigins.includes(targetUrl.origin)) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: origin is not allowed`, {
+        origin: targetUrl.origin,
+        allowedOrigins: policy.allowedOrigins,
+      });
+    }
+    if (!policy.allowedPathPrefixes.some((prefix) => targetUrl.pathname.startsWith(prefix))) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} denied: path is not allowed`, {
+        path: targetUrl.pathname,
+        allowedPathPrefixes: policy.allowedPathPrefixes,
+      });
+    }
+    if (policy.allowedProtocols.length > 0) {
+      for (const protocol of request.protocols) {
+        if (!policy.allowedProtocols.includes(protocol.toLowerCase())) {
+          this.incrementNetCounter("policyRejected");
+          throw new KernelError("E_NET_POLICY", `${methodName} denied: protocol '${protocol}' is not allowed`, {
+            protocol,
+            allowedProtocols: policy.allowedProtocols,
+          });
+        }
+      }
+    }
+    return targetUrl;
+  }
+
+  getWsRecord(instanceId, connectionId, methodName) {
+    const record = this.wsConnections.get(connectionId);
+    if (!record || record.instanceId !== instanceId) {
+      throw new KernelError("E_NET_STATE", `${methodName} unknown connection id`, {
+        instanceId,
+        connectionId,
+      });
+    }
+    return record;
+  }
+
+  finalizeWsConnection(record, { code = 1000, reason = "", wasClean = true, source = "close" } = {}) {
+    if (record.finalized) {
+      return;
+    }
+    record.finalized = true;
+    record.status = "closed";
+    record.closedAt = new Date().toISOString();
+    record.close = {
+      code,
+      reason,
+      wasClean: Boolean(wasClean),
+      source,
+    };
+
+    if (record.connectTimeoutId !== null) {
+      clearTimeout(record.connectTimeoutId);
+      record.connectTimeoutId = null;
+    }
+
+    if (record.connectReject) {
+      const codeName = source === "timeout" ? "E_NET_TIMEOUT" : "E_NET_CONNECT";
+      const closeSummary = reason && reason.length > 0 ? `${code} (${reason})` : String(code);
+      const errorSuffix =
+        record.lastError && typeof record.lastError.message === "string" && record.lastError.message.length > 0
+          ? `; error=${record.lastError.message}`
+          : "";
+      record.connectReject(
+        new KernelError(codeName, `kernel.net.ws.connect failed (${codeName}): close=${closeSummary}${errorSuffix}`, {
+          connectionId: record.connectionId,
+          url: record.url,
+          lastError: record.lastError,
+          close: record.close,
+        }),
+      );
+      record.connectResolve = null;
+      record.connectReject = null;
+    }
+
+    this.wsConnections.delete(record.connectionId);
+    const ownedSet = this.wsConnectionsByInstance.get(record.instanceId);
+    if (ownedSet) {
+      ownedSet.delete(record.connectionId);
+      if (ownedSet.size === 0) {
+        this.wsConnectionsByInstance.delete(record.instanceId);
+      }
+    }
+
+    this.emitNetEvent("ws.close", {
+      instanceId: record.instanceId,
+      connectionId: record.connectionId,
+      code,
+      reason,
+      wasClean: Boolean(wasClean),
+      source,
+      queueDepth: record.inbox.length,
+      url: record.url,
+      lastError: record.lastError,
+    });
+  }
+
+  forceCloseWsConnection(record, { code = 1000, reason = "", source = "close" } = {}) {
+    try {
+      if (record.socket && typeof record.socket.close === "function") {
+        record.socket.close(code, reason);
+      }
+    } catch (_error) {
+      // close can throw if socket state is already terminal; deterministic finalize still runs.
+    }
+    this.finalizeWsConnection(record, { code, reason, wasClean: true, source });
+  }
+
+  closeInstanceSockets(instanceId, reason = "kernel.stop") {
+    const ids = Array.from(this.wsConnectionsByInstance.get(instanceId) ?? []);
+    for (const connectionId of ids) {
+      const record = this.wsConnections.get(connectionId);
+      if (!record) {
+        continue;
+      }
+      record.inbox = [];
+      this.forceCloseWsConnection(record, {
+        code: 1000,
+        reason,
+        source: reason,
+      });
+    }
+    return ids.length;
+  }
+
+  async queueWsInboundMessage(record, data) {
+    if (record.finalized) {
+      return;
+    }
+
+    let message = null;
+    if (typeof data === "string") {
+      const bytes = TEXT_ENCODER.encode(data);
+      message = {
+        kind: "text",
+        encoding: "utf8",
+        data,
+        byteLength: bytes.byteLength,
+      };
+    } else {
+      let binaryBytes = null;
+      if (data instanceof ArrayBuffer) {
+        binaryBytes = new Uint8Array(data);
+      } else if (ArrayBuffer.isView(data)) {
+        binaryBytes = new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+        binaryBytes = new Uint8Array(await data.arrayBuffer());
+      } else {
+        return;
+      }
+
+      message = {
+        kind: "binary",
+        encoding: "base64",
+        data: decodeBytesData(binaryBytes, "base64"),
+        byteLength: binaryBytes.byteLength,
+      };
+    }
+
+    const maxMessageBytes = this.getEffectiveLimit(this.maxWsMessageBytes, record.policy.maxMessageBytes);
+    if (message.byteLength > maxMessageBytes) {
+      this.incrementNetCounter("quotaRejected");
+      this.emitNetEvent("ws.message.dropped", {
+        instanceId: record.instanceId,
+        connectionId: record.connectionId,
+        reason: "message-size",
+        messageBytes: message.byteLength,
+        maxMessageBytes,
+      });
+      this.forceCloseWsConnection(record, {
+        code: 1009,
+        reason: "message-too-large",
+        source: "quota",
+      });
+      return;
+    }
+
+    const maxQueueDepth = this.getEffectiveLimit(this.maxWsQueueDepth, record.policy.maxQueueDepth);
+    if (record.inbox.length >= maxQueueDepth) {
+      this.incrementNetCounter("quotaRejected");
+      this.emitNetEvent("ws.message.dropped", {
+        instanceId: record.instanceId,
+        connectionId: record.connectionId,
+        reason: "queue-overflow",
+        queueDepth: record.inbox.length,
+        maxQueueDepth,
+      });
+      this.forceCloseWsConnection(record, {
+        code: 1009,
+        reason: "queue-overflow",
+        source: "quota",
+      });
+      return;
+    }
+
+    record.inbox.push({
+      ...message,
+      timestamp: new Date().toISOString(),
+    });
+    this.incrementNetCounter("wsMessagesReceived");
+    this.incrementNetCounter("bytesWsReceived", message.byteLength);
+  }
+
+  async handleNetWsConnect(payload, callerId) {
+    const methodName = "kernel.net.ws.connect";
+    const caller = this.resolveNetCaller(payload, callerId, methodName);
+    const request = caller.request;
+    const instanceId = caller.instanceId;
+    const handle = this.requireCapabilityHandle(instanceId, "net:ws", "connect", methodName);
+    const policy = handle.policy;
+    const protocols = this.normalizeWsProtocols(request.protocols, methodName);
+    const targetUrl = this.assertWsPolicyAllowed(
+      policy,
+      {
+        url: ensureNonEmptyString(request.url, `${methodName} url`, "E_NET_REQUEST"),
+        protocols,
+      },
+      methodName,
+    );
+
+    const requestedTimeout =
+      request.timeoutMs === undefined || request.timeoutMs === null
+        ? null
+        : ensurePositiveInteger(request.timeoutMs, `${methodName} timeoutMs`, "E_NET_REQUEST");
+    const maxTimeoutMs = this.getEffectiveLimit(this.maxWsConnectTimeoutMs, policy.connectTimeoutMs);
+    if (requestedTimeout !== null && requestedTimeout > maxTimeoutMs) {
+      this.incrementNetCounter("policyRejected");
+      throw new KernelError("E_NET_POLICY", `${methodName} timeout exceeds policy limit`, {
+        timeoutMs: requestedTimeout,
+        maxTimeoutMs,
+      });
+    }
+    const timeoutMs = requestedTimeout ?? maxTimeoutMs;
+
+    if (this.wsConnections.size >= this.maxWsConnections) {
+      this.incrementNetCounter("quotaRejected");
+      throw new KernelError("E_NET_QUOTA", `${methodName} active socket limit exceeded`, {
+        activeSockets: this.wsConnections.size,
+        maxWsConnections: this.maxWsConnections,
+      });
+    }
+
+    const WebSocketImpl = this.ensureWebSocketAvailable();
+    const connectionId = `ws-${this.wsConnectionCounter}`;
+    this.wsConnectionCounter += 1;
+
+    let socket;
+    try {
+      socket = new WebSocketImpl(targetUrl.toString(), protocols.length > 0 ? protocols : undefined);
+    } catch (error) {
+      this.incrementNetCounter("wsConnectFailed");
+      throw new KernelError("E_NET_CONNECT", `${methodName} failed to create socket`, normalizeKernelError(error));
+    }
+
+    if ("binaryType" in socket) {
+      socket.binaryType = "arraybuffer";
+    }
+
+    const record = {
+      connectionId,
+      instanceId,
+      url: targetUrl.toString(),
+      protocols,
+      policy,
+      socket,
+      inbox: [],
+      status: "connecting",
+      createdAt: new Date().toISOString(),
+      openedAt: null,
+      closedAt: null,
+      close: null,
+      finalized: false,
+      connectTimeoutId: null,
+      connectResolve: null,
+      connectReject: null,
+      lastError: null,
+    };
+
+    this.wsConnections.set(connectionId, record);
+    const ownedSet = this.wsConnectionsByInstance.get(instanceId) ?? new Set();
+    ownedSet.add(connectionId);
+    this.wsConnectionsByInstance.set(instanceId, ownedSet);
+
+    this.incrementNetCounter("wsConnectStarted");
+    this.emitNetEvent("ws.connect.start", {
+      instanceId,
+      connectionId,
+      url: record.url,
+      protocols,
+      timeoutMs,
+    });
+
+    const connectPromise = new Promise((resolve, reject) => {
+      record.connectResolve = resolve;
+      record.connectReject = reject;
+      if (timeoutMs > 0) {
+        record.connectTimeoutId = setTimeout(() => {
+          this.forceCloseWsConnection(record, {
+            code: 1000,
+            reason: "connect-timeout",
+            source: "timeout",
+          });
+        }, timeoutMs);
+      }
+    });
+
+    socket.onopen = () => {
+      if (record.finalized) {
+        return;
+      }
+      record.status = "open";
+      record.openedAt = new Date().toISOString();
+      if (record.connectTimeoutId !== null) {
+        clearTimeout(record.connectTimeoutId);
+        record.connectTimeoutId = null;
+      }
+      if (record.connectResolve) {
+        record.connectResolve();
+        record.connectResolve = null;
+        record.connectReject = null;
+      }
+      this.incrementNetCounter("wsConnectSucceeded");
+      this.emitNetEvent("ws.connect.success", {
+        instanceId,
+        connectionId,
+        url: record.url,
+      });
+    };
+
+    socket.onerror = (event) => {
+      if (record.finalized) {
+        return;
+      }
+      const eventMessage =
+        event && typeof event === "object" && typeof event.message === "string" && event.message.length > 0
+          ? event.message
+          : "WebSocket transport error";
+      record.lastError = {
+        code: "E_NET_CONNECT",
+        message: eventMessage,
+        eventType: typeof event?.type === "string" ? event.type : null,
+      };
+      this.emitNetEvent("ws.error", {
+        instanceId,
+        connectionId,
+        code: "E_NET_CONNECT",
+        message: eventMessage,
+        url: record.url,
+      });
+    };
+
+    socket.onclose = (event) => {
+      const code = Number.isInteger(event?.code) ? event.code : 1006;
+      const reason = typeof event?.reason === "string" ? event.reason : "";
+      const wasClean = Boolean(event?.wasClean);
+      const source = record.status === "connecting" ? "connect-failed" : "remote";
+      this.finalizeWsConnection(record, { code, reason, wasClean, source });
+    };
+
+    socket.onmessage = (event) => {
+      void this.queueWsInboundMessage(record, event?.data);
+    };
+
+    try {
+      await connectPromise;
+    } catch (error) {
+      this.incrementNetCounter("wsConnectFailed");
+      throw error;
+    }
+
+    return {
+      instanceId,
+      connectionId,
+      status: record.status,
+      url: record.url,
+      protocols,
+    };
+  }
+
+  normalizeWsOutboundData(rawData, encoding, methodName) {
+    if (typeof rawData === "string") {
+      if (encoding === "base64") {
+        const bytes = encodeStringData(rawData, "base64");
+        return {
+          kind: "binary",
+          data: bytes,
+          byteLength: bytes.byteLength,
+        };
+      }
+      return {
+        kind: "text",
+        data: rawData,
+        byteLength: TEXT_ENCODER.encode(rawData).byteLength,
+      };
+    }
+    if (rawData instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(rawData);
+      return {
+        kind: "binary",
+        data: bytes,
+        byteLength: bytes.byteLength,
+      };
+    }
+    if (ArrayBuffer.isView(rawData)) {
+      const bytes = new Uint8Array(rawData.buffer.slice(rawData.byteOffset, rawData.byteOffset + rawData.byteLength));
+      return {
+        kind: "binary",
+        data: bytes,
+        byteLength: bytes.byteLength,
+      };
+    }
+    throw new KernelError("E_NET_REQUEST", `${methodName} data must be string or binary bytes`);
+  }
+
+  handleNetWsSend(payload, callerId) {
+    const methodName = "kernel.net.ws.send";
+    const caller = this.resolveNetCaller(payload, callerId, methodName);
+    const request = caller.request;
+    const instanceId = caller.instanceId;
+    this.requireCapabilityHandle(instanceId, "net:ws", "send", methodName);
+    const connectionId = ensureNonEmptyString(request.connectionId, `${methodName} connectionId`, "E_NET_REQUEST");
+    const record = this.getWsRecord(instanceId, connectionId, methodName);
+    if (record.status !== "open" || record.finalized) {
+      throw new KernelError("E_NET_STATE", `${methodName} denied: socket is not open`, {
+        connectionId,
+        status: record.status,
+      });
+    }
+
+    const encoding = this.resolveFsEncoding(request.encoding ?? "utf8", `${methodName} encoding`);
+    const outbound = this.normalizeWsOutboundData(request.data, encoding, methodName);
+    const maxMessageBytes = this.getEffectiveLimit(this.maxWsMessageBytes, record.policy.maxMessageBytes);
+    if (outbound.byteLength > maxMessageBytes) {
+      this.incrementNetCounter("quotaRejected");
+      throw new KernelError("E_NET_QUOTA", `${methodName} message exceeds limit`, {
+        actualBytes: outbound.byteLength,
+        maxMessageBytes,
+      });
+    }
+
+    try {
+      record.socket.send(outbound.kind === "binary" ? outbound.data : outbound.data);
+    } catch (error) {
+      throw new KernelError("E_NET_STATE", `${methodName} send failed`, normalizeKernelError(error));
+    }
+
+    this.incrementNetCounter("wsMessagesSent");
+    this.incrementNetCounter("bytesWsSent", outbound.byteLength);
+    this.emitNetEvent("ws.send", {
+      instanceId,
+      connectionId,
+      kind: outbound.kind,
+      byteLength: outbound.byteLength,
+    });
+
+    return {
+      instanceId,
+      connectionId,
+      status: record.status,
+      sent: {
+        kind: outbound.kind,
+        byteLength: outbound.byteLength,
+      },
+    };
+  }
+
+  handleNetWsRecv(payload, callerId) {
+    const methodName = "kernel.net.ws.recv";
+    const caller = this.resolveNetCaller(payload, callerId, methodName);
+    const request = caller.request;
+    const instanceId = caller.instanceId;
+    this.requireCapabilityHandle(instanceId, "net:ws", "recv", methodName);
+    const connectionId = ensureNonEmptyString(request.connectionId, `${methodName} connectionId`, "E_NET_REQUEST");
+    const record = this.getWsRecord(instanceId, connectionId, methodName);
+    const message = record.inbox.shift() ?? null;
+
+    return {
+      instanceId,
+      connectionId,
+      status: record.status,
+      queueDepth: record.inbox.length,
+      message,
+      closed: record.close,
+    };
+  }
+
+  handleNetWsClose(payload, callerId) {
+    const methodName = "kernel.net.ws.close";
+    const caller = this.resolveNetCaller(payload, callerId, methodName);
+    const request = caller.request;
+    const instanceId = caller.instanceId;
+    this.requireCapabilityHandle(instanceId, "net:ws", "close", methodName);
+    const connectionId = ensureNonEmptyString(request.connectionId, `${methodName} connectionId`, "E_NET_REQUEST");
+    const record = this.getWsRecord(instanceId, connectionId, methodName);
+    const code = request.code === undefined ? 1000 : ensurePositiveInteger(request.code, `${methodName} code`, "E_NET_REQUEST");
+    const reason =
+      request.reason === undefined || request.reason === null
+        ? ""
+        : ensureNonEmptyString(request.reason, `${methodName} reason`, "E_NET_REQUEST");
+    this.forceCloseWsConnection(record, {
+      code,
+      reason,
+      source: "api",
+    });
+    return {
+      instanceId,
+      connectionId,
+      status: "closed",
+      close: {
+        code,
+        reason,
+      },
+    };
+  }
+
+  handleNetState() {
+    const perInstance = Array.from(this.instances.values())
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((instance) => ({
+        instanceId: instance.id,
+        status: instance.status,
+        inflightHttpRequests: this.getInstanceHttpInflight(instance.id),
+        activeSockets: this.getInstanceSocketCount(instance.id),
+      }));
+
+    return {
+      limits: {
+        maxHttpInflightRequests: this.maxHttpInflightRequests,
+        maxHttpRequestBytes: this.maxHttpRequestBytes,
+        maxHttpResponseBytes: this.maxHttpResponseBytes,
+        maxHttpTimeoutMs: this.maxHttpTimeoutMs,
+        maxWsConnections: this.maxWsConnections,
+        maxWsQueueDepth: this.maxWsQueueDepth,
+        maxWsMessageBytes: this.maxWsMessageBytes,
+        maxWsConnectTimeoutMs: this.maxWsConnectTimeoutMs,
+      },
+      usage: {
+        activeHttpRequests: this.activeHttpRequests,
+        activeSockets: this.wsConnections.size,
+      },
+      counters: { ...this.netCounters },
+      instances: perInstance,
+    };
   }
 
   handleStop(payload) {
@@ -671,6 +2417,9 @@ export class KernelRuntime {
     instance.status = "stopped";
     instance.stoppedAt = new Date().toISOString();
     instance.mailbox = [];
+    this.activeHttpRequests = Math.max(0, this.activeHttpRequests - this.getInstanceHttpInflight(instanceId));
+    this.httpInflightByInstance.delete(instanceId);
+    const closedSocketCount = this.closeInstanceSockets(instanceId, "kernel.stop");
 
     const revokedHandles = this.handleTable.revokeOwner(instanceId);
     this.emitLifecycle(instanceId, instance.status);
@@ -679,10 +2428,12 @@ export class KernelRuntime {
       instanceId,
       status: instance.status,
       revokedHandleCount: revokedHandles.length,
+      closedSocketCount,
     };
   }
 
-  handleListInstances() {
+  async handleListInstances() {
+    await this.ensureStorageInitialized();
     const instances = Array.from(this.instances.values())
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((instance) => ({
@@ -693,6 +2444,8 @@ export class KernelRuntime {
         memoryPages: instance.memoryPages,
         inboxDepth: instance.mailbox.length,
         handleCount: this.handleTable.listForOwner(instance.id).length,
+        inflightHttpRequests: this.getInstanceHttpInflight(instance.id),
+        activeSockets: this.getInstanceSocketCount(instance.id),
       }));
 
     return {
@@ -702,11 +2455,22 @@ export class KernelRuntime {
         maxMessageBytes: this.maxMessageBytes,
         maxIpcQueueDepth: this.maxIpcQueueDepth,
         maxMemoryPages: this.maxMemoryPages,
+        maxHttpInflightRequests: this.maxHttpInflightRequests,
+        maxHttpRequestBytes: this.maxHttpRequestBytes,
+        maxHttpResponseBytes: this.maxHttpResponseBytes,
+        maxHttpTimeoutMs: this.maxHttpTimeoutMs,
+        maxWsConnections: this.maxWsConnections,
+        maxWsQueueDepth: this.maxWsQueueDepth,
+        maxWsMessageBytes: this.maxWsMessageBytes,
       },
       usage: {
         runningInstanceCount: instances.filter((instance) => instance.status === "running").length,
         usedMemoryPages: this.getUsedMemoryPages(),
+        activeHttpRequests: this.activeHttpRequests,
+        activeSockets: this.wsConnections.size,
       },
+      network: this.handleNetState(),
+      storage: this.storage.getState(),
     };
   }
 
@@ -835,6 +2599,139 @@ export class KernelRuntime {
     };
   }
 
+  resolveFsEncoding(rawEncoding, methodName) {
+    if (rawEncoding === undefined || rawEncoding === null) {
+      return "utf8";
+    }
+    if (rawEncoding !== "utf8" && rawEncoding !== "base64") {
+      throw new KernelError("E_FS_ENCODING", `${methodName} encoding must be 'utf8' or 'base64'`);
+    }
+    return rawEncoding;
+  }
+
+  coerceFsWriteBytes(dataValue, encoding, methodName) {
+    if (typeof dataValue === "string") {
+      return encodeStringData(dataValue, encoding);
+    }
+
+    if (dataValue instanceof ArrayBuffer) {
+      return new Uint8Array(dataValue);
+    }
+
+    if (ArrayBuffer.isView(dataValue)) {
+      return new Uint8Array(dataValue.buffer.slice(dataValue.byteOffset, dataValue.byteOffset + dataValue.byteLength));
+    }
+
+    throw new KernelError("E_FS_ENCODING", `${methodName} data must be a string or binary buffer`);
+  }
+
+  async handleFsOpen(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.open");
+    const path = ensureNonEmptyString(request.path, "kernel.fs.open path", "E_FS_PATH");
+    const type = request.type === "dir" ? "dir" : "file";
+
+    await this.ensureStorageInitialized();
+    return this.storage.fsOpen(path, {
+      create: Boolean(request.create),
+      type,
+    });
+  }
+
+  async handleFsRead(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.read");
+    const path = ensureNonEmptyString(request.path, "kernel.fs.read path", "E_FS_PATH");
+    const encoding = this.resolveFsEncoding(request.encoding, "kernel.fs.read");
+
+    await this.ensureStorageInitialized();
+    const result = await this.storage.fsRead(path);
+    return {
+      path: result.path,
+      mount: result.mount,
+      backend: result.backend,
+      immutable: result.immutable,
+      size: result.size,
+      ctime: result.ctime,
+      mtime: result.mtime,
+      encoding,
+      data: decodeBytesData(result.bytes, encoding),
+    };
+  }
+
+  async handleFsWrite(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.write");
+    const path = ensureNonEmptyString(request.path, "kernel.fs.write path", "E_FS_PATH");
+    if (!("data" in request)) {
+      throw new KernelError("E_FS_ENCODING", "kernel.fs.write requires data");
+    }
+
+    const encoding = this.resolveFsEncoding(request.encoding, "kernel.fs.write");
+    const bytes = this.coerceFsWriteBytes(request.data, encoding, "kernel.fs.write");
+    await this.ensureStorageInitialized();
+    return this.storage.fsWrite(path, bytes, {
+      createParents: request.createParents !== false,
+    });
+  }
+
+  async handleFsList(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.list");
+    const path = ensureNonEmptyString(request.path ?? "/", "kernel.fs.list path", "E_FS_PATH");
+
+    await this.ensureStorageInitialized();
+    return this.storage.fsList(path);
+  }
+
+  async handleFsRename(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.rename");
+    const fromPath = ensureNonEmptyString(request.from, "kernel.fs.rename from", "E_FS_PATH");
+    const toPath = ensureNonEmptyString(request.to, "kernel.fs.rename to", "E_FS_PATH");
+
+    await this.ensureStorageInitialized();
+    return this.storage.fsRename(fromPath, toPath);
+  }
+
+  async handleFsStat(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.stat");
+    const path = ensureNonEmptyString(request.path ?? "/", "kernel.fs.stat path", "E_FS_PATH");
+
+    await this.ensureStorageInitialized();
+    return this.storage.fsStat(path);
+  }
+
+  async handleFsDelete(payload) {
+    const request = ensurePayloadObject(payload, "kernel.fs.delete");
+    const path = ensureNonEmptyString(request.path, "kernel.fs.delete path", "E_FS_PATH");
+
+    await this.ensureStorageInitialized();
+    return this.storage.fsDelete(path, {
+      recursive: Boolean(request.recursive),
+    });
+  }
+
+  async handleStorageState() {
+    await this.ensureStorageInitialized();
+    await this.ensurePersistenceAttempted();
+    return this.storage.getState();
+  }
+
+  async handleDataExport() {
+    await this.ensureStorageInitialized();
+    await this.ensurePersistenceAttempted();
+    const bundle = await this.storage.exportDataBundle();
+    return {
+      bundle,
+      byteLength: TEXT_ENCODER.encode(JSON.stringify(bundle)).byteLength,
+    };
+  }
+
+  async handleDataImport(payload) {
+    const request = ensurePayloadObject(payload, "kernel.data.import");
+    const bundle = isPlainObject(request.bundle) ? request.bundle : request;
+
+    await this.ensureStorageInitialized();
+    await this.ensurePersistenceAttempted();
+    return this.storage.importDataBundle(bundle);
+  }
+
   getPrincipal(principalId) {
     if (principalId === "shell") {
       return this.shellState;
@@ -932,6 +2829,22 @@ export class KernelRuntime {
       level,
       message,
       fields,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  emitPackageEvent(event, payload = {}) {
+    this.emitEvent("runtime.package", {
+      event,
+      ...payload,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  emitNetEvent(event, payload = {}) {
+    this.emitEvent("runtime.net", {
+      event,
+      ...payload,
       timestamp: new Date().toISOString(),
     });
   }

@@ -1,0 +1,37 @@
+{
+  "schema": "web-kernel.channel.v1",
+  "channel": "stable",
+  "updatedAt": "2026-02-08T00:00:00.000Z",
+  "apps": {
+    "demo.ping-logger": {
+      "manifest": {
+        "digest": "sha256:88a44e70e3985161b5c58f40a5f948c25a817fcbb4cf3eca4fb8a0c1fbb9c53f",
+        "url": "../apps/sha256/88a44e70e3985161b5c58f40a5f948c25a817fcbb4cf3eca4fb8a0c1fbb9c53f/manifest.json"
+      },
+      "module": {
+        "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+        "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
+      }
+    },
+    "demo.net-client": {
+      "manifest": {
+        "digest": "sha256:7ae9b59cd05bc1f8035b5709d4afa1acc0cd12c6644e26f27167f113642ff8b3",
+        "url": "../apps/sha256/7ae9b59cd05bc1f8035b5709d4afa1acc0cd12c6644e26f27167f113642ff8b3/manifest.json"
+      },
+      "module": {
+        "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+        "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
+      }
+    },
+    "demo.net-debug": {
+      "manifest": {
+        "digest": "sha256:f86070f1dbb98222d7ed22d6033d8a48437effa87b567f493e9649458c3e0ef5",
+        "url": "../apps/sha256/f86070f1dbb98222d7ed22d6033d8a48437effa87b567f493e9649458c3e0ef5/manifest.json"
+      },
+      "module": {
+        "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+        "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
+      }
+    }
+  }
+}

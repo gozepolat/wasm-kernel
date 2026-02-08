@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { createEnvelope } from "../src/shared/ipc.js";
 import { KernelRuntime } from "../src/worker/runtime.js";
-
-function toArrayBuffer(buffer) {
-  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-}
+import { createLocalFetch, TEST_RUNTIME_URL } from "./test-utils.mjs";
 
 let requestCounter = 0;
 
@@ -39,10 +35,15 @@ async function invoke(runtime, outbound, { method, payload, from = "shell" }) {
   return response.payload;
 }
 
-async function loadArtifact() {
-  const manifest = JSON.parse(await readFile(new URL("../src/apps/demo-app.manifest.json", import.meta.url), "utf8"));
-  const wasm = await readFile(new URL("../src/apps/demo-app.wasm", import.meta.url));
-  return { manifest, wasmBytes: toArrayBuffer(wasm) };
+function createRuntime(overrides = {}) {
+  const outbound = [];
+  const runtime = new KernelRuntime({
+    postMessage: (message) => outbound.push(structuredClone(message)),
+    fetchImpl: createLocalFetch(import.meta.url),
+    runtimeUrl: TEST_RUNTIME_URL,
+    ...overrides,
+  });
+  return { runtime, outbound };
 }
 
 async function boot(runtime, outbound) {
@@ -56,21 +57,34 @@ async function boot(runtime, outbound) {
   assert.equal(ack.ok, true);
 }
 
+async function installDemoPackage(runtime, outbound, overrides = {}) {
+  const response = await invoke(runtime, outbound, {
+    method: "kernel.package.install",
+    payload: {
+      channel: "stable",
+      appId: "demo.ping-logger",
+      ...overrides,
+    },
+  });
+  assert.equal(response.ok, true);
+  return response.result;
+}
+
 async function spawn(runtime, outbound, overrides = {}) {
-  const artifact = await loadArtifact();
+  const install = await installDemoPackage(runtime, outbound, overrides.install ?? {});
   const response = await invoke(runtime, outbound, {
     method: "kernel.spawn",
-    payload: { ...artifact, ...overrides },
+    payload: {
+      packageRef: install.packageRef,
+      ...overrides,
+    },
   });
   assert.equal(response.ok, true);
   return response.result;
 }
 
 test("phase1: methods are gated until worker.ack", async () => {
-  const outbound = [];
-  const runtime = new KernelRuntime({
-    postMessage: (message) => outbound.push(structuredClone(message)),
-  });
+  const { runtime, outbound } = createRuntime();
 
   runtime.start();
   assert.equal(outbound[0]?.method, "worker.ready");
@@ -96,10 +110,7 @@ test("phase1: methods are gated until worker.ack", async () => {
 });
 
 test("phase1: handle rights checks and lifecycle stop/list", async () => {
-  const outbound = [];
-  const runtime = new KernelRuntime({
-    postMessage: (message) => outbound.push(structuredClone(message)),
-  });
+  const { runtime, outbound } = createRuntime();
 
   await boot(runtime, outbound);
   const spawned = await spawn(runtime, outbound);
@@ -139,10 +150,7 @@ test("phase1: handle rights checks and lifecycle stop/list", async () => {
 });
 
 test("phase1: ipc send/recv with handle transfer rules", async () => {
-  const outbound = [];
-  const runtime = new KernelRuntime({
-    postMessage: (message) => outbound.push(structuredClone(message)),
-  });
+  const { runtime, outbound } = createRuntime();
 
   await boot(runtime, outbound);
   const app1 = await spawn(runtime, outbound);
@@ -215,12 +223,10 @@ test("phase1: ipc send/recv with handle transfer rules", async () => {
 });
 
 test("phase1: quotas for memory pages, ipc queue depth, and message size", async () => {
-  const outbound = [];
-  const runtime = new KernelRuntime({
-    postMessage: (message) => outbound.push(structuredClone(message)),
+  const { runtime, outbound } = createRuntime({
     maxMemoryPages: 1,
     maxIpcQueueDepth: 1,
-    maxMessageBytes: 512,
+    maxMessageBytes: 8192,
   });
 
   await boot(runtime, outbound);
@@ -228,7 +234,10 @@ test("phase1: quotas for memory pages, ipc queue depth, and message size", async
 
   const secondSpawn = await invoke(runtime, outbound, {
     method: "kernel.spawn",
-    payload: { ...(await loadArtifact()), memoryPages: 1 },
+    payload: {
+      packageRef: (await installDemoPackage(runtime, outbound)).packageRef,
+      memoryPages: 1,
+    },
   });
   assert.equal(secondSpawn.ok, false);
   assert.equal(secondSpawn.error.code, "E_QUOTA_MEMORY");
@@ -268,7 +277,7 @@ test("phase1: quotas for memory pages, ipc queue depth, and message size", async
     payload: {
       from: "shell",
       to: app1.instanceId,
-      message: "x".repeat(4096),
+      message: "x".repeat(20000),
       transferHandles: [],
     },
   });
@@ -277,9 +286,7 @@ test("phase1: quotas for memory pages, ipc queue depth, and message size", async
 });
 
 test("phase1: request queue depth limit returns deterministic failure", async () => {
-  const outbound = [];
-  const runtime = new KernelRuntime({
-    postMessage: (message) => outbound.push(structuredClone(message)),
+  const { runtime, outbound } = createRuntime({
     maxQueueDepth: 1,
   });
 
