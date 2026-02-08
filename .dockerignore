@@ -1,0 +1,15 @@
+**/.git
+**/.gitignore
+**/.gitmodules
+**/.DS_Store
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.env
+.env.staging
+outputs/
+pipeline_test_output/
+slurm_logs/
+*.pt
+*.npy

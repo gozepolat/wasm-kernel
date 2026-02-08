@@ -1,0 +1,8 @@
+{
+  "id": "demo.ping-logger",
+  "name": "Phase0 Ping Logger",
+  "version": "0.0.1",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc"],
+  "description": "A tiny demo artifact that validates spawn, IPC ping/pong, and log forwarding."
+}

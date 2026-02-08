@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:22-alpine AS build
+WORKDIR /workspace
+
+COPY package.json ./
+COPY src ./src
+COPY tests ./tests
+COPY tools ./tools
+
+RUN npm run build
+
+FROM build AS test
+RUN npm test
+
+FROM python:3.12-alpine AS runtime
+WORKDIR /srv/web
+COPY --from=build /workspace/dist ./dist
+
+EXPOSE 8080
+CMD ["python3", "-m", "http.server", "8080", "--directory", "dist"]

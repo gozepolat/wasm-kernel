@@ -1,0 +1,11 @@
+{
+  "name": "web-kernel-phase0",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "test": "node --test tests/phase0.smoke.test.mjs",
+    "check": "npm run build && npm run test"
+  }
+}
