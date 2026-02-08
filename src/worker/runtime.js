@@ -6,6 +6,13 @@ import {
   makeSuccessPayload,
   normalizeError,
 } from "../shared/ipc.js";
+import {
+  SHARED_IPC_SCHEMA,
+  createSharedIpcEndpoint,
+  decodeSharedEnvelopeBytes,
+  encodeSharedEnvelope,
+  isSharedEnvelopeSerializable,
+} from "../shared/shared-memory-ipc.js";
 import { StorageController, decodeBytesData, encodeStringData } from "./storage.js";
 
 const SUPPORTED_CAPABILITIES = Object.freeze(["log", "ipc", "net:http", "net:ws"]);
@@ -27,6 +34,12 @@ const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
 const DEFAULT_CHANNEL = "stable";
 const DEFAULT_APP_ID = "demo.ping-logger";
 const SHA256_PREFIX = "sha256:";
+const RUNTIME_MODE_BASELINE = "baseline";
+const RUNTIME_MODE_PERFORMANCE = "performance";
+const SIGNATURE_POLICY_ALLOW_UNSIGNED = "allow-unsigned";
+const SIGNATURE_POLICY_REQUIRE_TRUSTED = "require-trusted";
+const SIGNATURE_ALGORITHM_HS256 = "HS256";
+const SHARED_NOTIFY_MESSAGE = Object.freeze({ type: "IPC_SHARED_NOTIFY" });
 
 const HANDLE_RIGHTS = Object.freeze({
   proc: Object.freeze(["spawn", "stop", "list", "inspect", "proxy"]),
@@ -369,6 +382,197 @@ async function sha256DigestHex(bytes) {
   return arrayBufferToHex(digestBuffer);
 }
 
+function decodeBase64ToBytes(value, fieldName, code = "E_SIGNATURE_POLICY") {
+  const encoded = ensureNonEmptyString(value, fieldName, code);
+  try {
+    if (typeof Buffer !== "undefined") {
+      return new Uint8Array(Buffer.from(encoded, "base64"));
+    }
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  } catch (error) {
+    throw new KernelError(code, `${fieldName} must be valid base64`, normalizeKernelError(error));
+  }
+}
+
+function normalizeSignatureAlgorithm(value, fieldName, code = "E_SIGNATURE_POLICY") {
+  const raw = ensureNonEmptyString(value, fieldName, code).toUpperCase();
+  if (raw === "HS256" || raw === "HMAC-SHA256") {
+    return SIGNATURE_ALGORITHM_HS256;
+  }
+  throw new KernelError(code, `${fieldName} must be HS256 or HMAC-SHA256`);
+}
+
+function normalizeOptionalSignatureMetadata(rawValue, fieldName, code = "E_SIGNATURE") {
+  if (!isPlainObject(rawValue)) {
+    return null;
+  }
+
+  const hasSig = Object.prototype.hasOwnProperty.call(rawValue, "sig");
+  const hasKeyId = Object.prototype.hasOwnProperty.call(rawValue, "keyId");
+  const hasAlg = Object.prototype.hasOwnProperty.call(rawValue, "alg");
+  if (!hasSig && !hasKeyId && !hasAlg) {
+    return null;
+  }
+
+  const sig = ensureNonEmptyString(rawValue.sig, `${fieldName}.sig`, code);
+  const keyId = ensureNonEmptyString(rawValue.keyId, `${fieldName}.keyId`, code);
+  const alg = normalizeSignatureAlgorithm(rawValue.alg, `${fieldName}.alg`, code);
+  decodeBase64ToBytes(sig, `${fieldName}.sig`, code);
+  return {
+    sig,
+    keyId,
+    alg,
+  };
+}
+
+function normalizeOptionalKeyIdList(rawValue, fieldName, code = "E_SIGNATURE_POLICY") {
+  if (rawValue === undefined || rawValue === null) {
+    return null;
+  }
+  const list = uniqueStrings(rawValue, fieldName, code);
+  if (list.length === 0) {
+    return null;
+  }
+  return list;
+}
+
+function normalizeSignaturePolicyMode(rawValue, fieldName, code = "E_SIGNATURE_POLICY") {
+  const value = ensureNonEmptyString(rawValue, fieldName, code).toLowerCase();
+  if (value === SIGNATURE_POLICY_ALLOW_UNSIGNED || value === SIGNATURE_POLICY_REQUIRE_TRUSTED) {
+    return value;
+  }
+  throw new KernelError(
+    code,
+    `${fieldName} must be '${SIGNATURE_POLICY_ALLOW_UNSIGNED}' or '${SIGNATURE_POLICY_REQUIRE_TRUSTED}'`,
+  );
+}
+
+function normalizeSignaturePolicyRule(rawRule, fieldName) {
+  if (!isPlainObject(rawRule)) {
+    throw new KernelError("E_SIGNATURE_POLICY", `${fieldName} must be an object`);
+  }
+  const mode = normalizeSignaturePolicyMode(rawRule.mode ?? SIGNATURE_POLICY_ALLOW_UNSIGNED, `${fieldName}.mode`);
+  const allowedKeyIds = normalizeOptionalKeyIdList(rawRule.allowedKeyIds, `${fieldName}.allowedKeyIds`);
+  return {
+    mode,
+    allowedKeyIds,
+  };
+}
+
+function normalizeTrustedKeyStore(rawValue) {
+  const trustedKeys = new Map();
+  if (rawValue === undefined || rawValue === null) {
+    return trustedKeys;
+  }
+  if (!isPlainObject(rawValue)) {
+    throw new KernelError("E_SIGNATURE_POLICY", "signaturePolicy.trustedKeys must be an object");
+  }
+
+  for (const [keyId, descriptor] of Object.entries(rawValue)) {
+    ensureNonEmptyString(keyId, "signaturePolicy.trustedKeys keyId", "E_SIGNATURE_POLICY");
+    if (!isPlainObject(descriptor)) {
+      throw new KernelError("E_SIGNATURE_POLICY", `signaturePolicy.trustedKeys['${keyId}'] must be an object`);
+    }
+    const alg = normalizeSignatureAlgorithm(
+      descriptor.alg ?? SIGNATURE_ALGORITHM_HS256,
+      `signaturePolicy.trustedKeys['${keyId}'].alg`,
+      "E_SIGNATURE_POLICY",
+    );
+    const keyBase64 = ensureNonEmptyString(
+      descriptor.keyBase64 ?? descriptor.key,
+      `signaturePolicy.trustedKeys['${keyId}'].keyBase64`,
+      "E_SIGNATURE_POLICY",
+    );
+    const keyBytes = decodeBase64ToBytes(
+      keyBase64,
+      `signaturePolicy.trustedKeys['${keyId}'].keyBase64`,
+      "E_SIGNATURE_POLICY",
+    );
+
+    trustedKeys.set(keyId, {
+      keyId,
+      alg,
+      keyBase64,
+      keyBytes,
+      importPromise: null,
+    });
+  }
+  return trustedKeys;
+}
+
+function normalizeSignaturePolicyRules(rawValue, fieldName) {
+  const rules = new Map();
+  if (rawValue === undefined || rawValue === null) {
+    return rules;
+  }
+  if (!isPlainObject(rawValue)) {
+    throw new KernelError("E_SIGNATURE_POLICY", `${fieldName} must be an object`);
+  }
+
+  for (const [ruleName, rule] of Object.entries(rawValue)) {
+    ensureNonEmptyString(ruleName, `${fieldName} key`, "E_SIGNATURE_POLICY");
+    rules.set(ruleName, normalizeSignaturePolicyRule(rule, `${fieldName}['${ruleName}']`));
+  }
+  return rules;
+}
+
+function normalizeSignaturePolicy(rawPolicy) {
+  if (rawPolicy === undefined || rawPolicy === null) {
+    return {
+      defaultMode: SIGNATURE_POLICY_ALLOW_UNSIGNED,
+      trustedKeys: new Map(),
+      channels: new Map(),
+      apps: new Map(),
+    };
+  }
+
+  if (!isPlainObject(rawPolicy)) {
+    throw new KernelError("E_SIGNATURE_POLICY", "signaturePolicy must be an object");
+  }
+
+  const defaultMode = normalizeSignaturePolicyMode(
+    rawPolicy.defaultMode ?? SIGNATURE_POLICY_ALLOW_UNSIGNED,
+    "signaturePolicy.defaultMode",
+    "E_SIGNATURE_POLICY",
+  );
+  const trustedKeys = normalizeTrustedKeyStore(rawPolicy.trustedKeys);
+  const channels = normalizeSignaturePolicyRules(rawPolicy.channels, "signaturePolicy.channels");
+  const apps = normalizeSignaturePolicyRules(rawPolicy.apps, "signaturePolicy.apps");
+
+  const allRuleMaps = [channels, apps];
+  for (const ruleMap of allRuleMaps) {
+    for (const [ruleName, rule] of ruleMap.entries()) {
+      if (!Array.isArray(rule.allowedKeyIds)) {
+        continue;
+      }
+      for (const keyId of rule.allowedKeyIds) {
+        if (!trustedKeys.has(keyId)) {
+          throw new KernelError(
+            "E_SIGNATURE_POLICY",
+            `signaturePolicy rule '${ruleName}' references unknown trusted key '${keyId}'`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    defaultMode,
+    trustedKeys,
+    channels,
+    apps,
+  };
+}
+
+function normalizeRuntimeMode(value) {
+  return value === RUNTIME_MODE_PERFORMANCE ? RUNTIME_MODE_PERFORMANCE : RUNTIME_MODE_BASELINE;
+}
+
 export class KernelError extends Error {
   constructor(code, message, details = null) {
     super(message);
@@ -595,11 +799,13 @@ function ensureManifest(manifest) {
     }
   }
   const capabilityPolicies = normalizeManifestCapabilityPolicies(manifest, requiredCapabilities);
+  const signature = normalizeOptionalSignatureMetadata(manifest, "manifest", "E_MANIFEST");
 
   return {
     ...manifest,
     requiredCapabilities,
     capabilityPolicies,
+    signature,
   };
 }
 
@@ -674,6 +880,9 @@ export class KernelRuntime {
     storageHost = globalThis,
     storageNamespace = "web-kernel-storage",
     storageBackendFactories = null,
+    requestedRuntimeMode = RUNTIME_MODE_BASELINE,
+    crossOriginIsolated = Boolean(globalThis.crossOriginIsolated),
+    signaturePolicy = null,
   } = {}) {
     if (typeof postMessage !== "function") {
       throw new TypeError("KernelRuntime requires a postMessage function");
@@ -707,6 +916,15 @@ export class KernelRuntime {
         : typeof globalThis?.location?.href === "string"
           ? globalThis.location.href
           : "https://kernel.invalid/worker/kernel.worker.js";
+    this.signaturePolicy = normalizeSignaturePolicy(signaturePolicy);
+    this.runtimeMode = this.resolveRuntimeMode({
+      requestedMode: requestedRuntimeMode,
+      crossOriginIsolated,
+    });
+    this.sharedIpc = {
+      enabled: false,
+      endpoint: null,
+    };
     this.bootAcknowledged = false;
     this.started = false;
     this.instanceCounter = 1;
@@ -769,6 +987,322 @@ export class KernelRuntime {
     this.persistenceInitPromise = null;
   }
 
+  resolveRuntimeMode({ requestedMode, crossOriginIsolated }) {
+    const requested = normalizeRuntimeMode(requestedMode);
+    const isolated = Boolean(crossOriginIsolated);
+    const sharedMemorySupported =
+      typeof SharedArrayBuffer === "function" &&
+      typeof Atomics === "object" &&
+      typeof Atomics.load === "function" &&
+      typeof Atomics.store === "function";
+
+    if (requested === RUNTIME_MODE_PERFORMANCE && isolated && sharedMemorySupported) {
+      return {
+        requested,
+        selected: RUNTIME_MODE_PERFORMANCE,
+        transport: "postMessage",
+        crossOriginIsolated: isolated,
+        sharedMemorySupported,
+        reason: null,
+      };
+    }
+
+    let reason = null;
+    if (requested === RUNTIME_MODE_PERFORMANCE && !isolated) {
+      reason = "crossOriginIsolated=false";
+    } else if (requested === RUNTIME_MODE_PERFORMANCE && !sharedMemorySupported) {
+      reason = "shared-memory-unavailable";
+    }
+
+    return {
+      requested,
+      selected: RUNTIME_MODE_BASELINE,
+      transport: "postMessage",
+      crossOriginIsolated: isolated,
+      sharedMemorySupported,
+      reason,
+    };
+  }
+
+  getRuntimeModeState() {
+    return {
+      requested: this.runtimeMode.requested,
+      selected: this.runtimeMode.selected,
+      transport: this.runtimeMode.transport,
+      crossOriginIsolated: this.runtimeMode.crossOriginIsolated,
+      sharedMemorySupported: this.runtimeMode.sharedMemorySupported,
+      reason: this.runtimeMode.reason,
+      sharedIpcReady: this.sharedIpc.enabled,
+    };
+  }
+
+  describeSignaturePolicy() {
+    return {
+      defaultMode: this.signaturePolicy.defaultMode,
+      trustedKeyIds: Array.from(this.signaturePolicy.trustedKeys.keys()).sort(),
+      channelRules: Array.from(this.signaturePolicy.channels.keys()).sort(),
+      appRules: Array.from(this.signaturePolicy.apps.keys()).sort(),
+    };
+  }
+
+  resolveSignaturePolicyRule(channel, appId) {
+    const result = {
+      mode: this.signaturePolicy.defaultMode,
+      allowedKeyIds: null,
+    };
+
+    const channelRule = this.signaturePolicy.channels.get(channel);
+    if (channelRule) {
+      result.mode = channelRule.mode;
+      if (Array.isArray(channelRule.allowedKeyIds)) {
+        result.allowedKeyIds = [...channelRule.allowedKeyIds];
+      }
+    }
+
+    const compositeKey = `${channel}:${appId}`;
+    const appRule = this.signaturePolicy.apps.get(compositeKey) ?? this.signaturePolicy.apps.get(appId);
+    if (appRule) {
+      result.mode = appRule.mode;
+      if (Array.isArray(appRule.allowedKeyIds)) {
+        result.allowedKeyIds = [...appRule.allowedKeyIds];
+      }
+    }
+
+    return result;
+  }
+
+  async importTrustedSignatureKey(trustedKey) {
+    if (!trustedKey) {
+      throw new KernelError("E_SIGNATURE_UNKNOWN_KEY", "Signature key is not configured");
+    }
+    if (trustedKey.importPromise) {
+      return trustedKey.importPromise;
+    }
+
+    const cryptoApi = globalThis.crypto;
+    if (!cryptoApi || !cryptoApi.subtle) {
+      throw new KernelError("E_SIGNATURE_VERIFY", "crypto.subtle is required for signature verification");
+    }
+
+    if (trustedKey.alg !== SIGNATURE_ALGORITHM_HS256) {
+      throw new KernelError("E_SIGNATURE_POLICY", `Unsupported signature key algorithm: ${trustedKey.alg}`);
+    }
+
+    trustedKey.importPromise = cryptoApi.subtle.importKey(
+      "raw",
+      trustedKey.keyBytes,
+      {
+        name: "HMAC",
+        hash: "SHA-256",
+      },
+      false,
+      ["verify"],
+    );
+    return trustedKey.importPromise;
+  }
+
+  async verifyArtifactSignature({ artifact, bytes, signature, channel, appId, stage }) {
+    const policyRule = this.resolveSignaturePolicyRule(channel, appId);
+    const requiresTrusted = policyRule.mode === SIGNATURE_POLICY_REQUIRE_TRUSTED;
+    const allowedKeyIds = Array.isArray(policyRule.allowedKeyIds) ? policyRule.allowedKeyIds : null;
+
+    if (!signature) {
+      if (requiresTrusted) {
+        const details = {
+          channel,
+          appId,
+          artifact,
+          stage,
+          mode: policyRule.mode,
+        };
+        this.emitPackageEvent("package.signature.failed", {
+          ...details,
+          code: "E_SIGNATURE_REQUIRED",
+          reason: "required-signature-missing",
+        });
+        throw new KernelError("E_SIGNATURE_REQUIRED", `${artifact} signature is required by policy`, details);
+      }
+
+      this.emitPackageEvent("package.signature.skipped", {
+        channel,
+        appId,
+        artifact,
+        stage,
+        mode: policyRule.mode,
+      });
+      return {
+        verified: false,
+        reason: "unsigned-allowed",
+      };
+    }
+
+    const trustedKey = this.signaturePolicy.trustedKeys.get(signature.keyId);
+    if (!trustedKey) {
+      const details = {
+        channel,
+        appId,
+        artifact,
+        stage,
+        keyId: signature.keyId,
+      };
+      this.emitPackageEvent("package.signature.failed", {
+        ...details,
+        code: "E_SIGNATURE_UNKNOWN_KEY",
+        reason: "unknown-key",
+      });
+      throw new KernelError("E_SIGNATURE_UNKNOWN_KEY", `${artifact} signature key is unknown`, details);
+    }
+
+    if (allowedKeyIds && !allowedKeyIds.includes(signature.keyId)) {
+      const details = {
+        channel,
+        appId,
+        artifact,
+        stage,
+        keyId: signature.keyId,
+        allowedKeyIds,
+      };
+      this.emitPackageEvent("package.signature.failed", {
+        ...details,
+        code: "E_SIGNATURE_UNKNOWN_KEY",
+        reason: "key-not-allowed",
+      });
+      throw new KernelError("E_SIGNATURE_UNKNOWN_KEY", `${artifact} signature key is not allowed`, details);
+    }
+
+    if (trustedKey.alg !== signature.alg) {
+      const details = {
+        channel,
+        appId,
+        artifact,
+        stage,
+        keyId: signature.keyId,
+        expectedAlg: trustedKey.alg,
+        actualAlg: signature.alg,
+      };
+      this.emitPackageEvent("package.signature.failed", {
+        ...details,
+        code: "E_SIGNATURE_UNKNOWN_KEY",
+        reason: "algorithm-mismatch",
+      });
+      throw new KernelError("E_SIGNATURE_UNKNOWN_KEY", `${artifact} signature algorithm mismatch`, details);
+    }
+
+    const cryptoApi = globalThis.crypto;
+    if (!cryptoApi || !cryptoApi.subtle) {
+      throw new KernelError("E_SIGNATURE_VERIFY", "crypto.subtle is required for signature verification");
+    }
+
+    const cryptoKey = await this.importTrustedSignatureKey(trustedKey);
+    const signatureBytes = decodeBase64ToBytes(signature.sig, `${artifact} signature`, "E_SIGNATURE_INVALID");
+
+    let verified = false;
+    try {
+      verified = await cryptoApi.subtle.verify(
+        {
+          name: "HMAC",
+        },
+        cryptoKey,
+        signatureBytes,
+        bytes,
+      );
+    } catch (error) {
+      throw new KernelError("E_SIGNATURE_INVALID", `${artifact} signature verification failed`, normalizeKernelError(error));
+    }
+
+    if (!verified) {
+      const details = {
+        channel,
+        appId,
+        artifact,
+        stage,
+        keyId: signature.keyId,
+      };
+      this.emitPackageEvent("package.signature.failed", {
+        ...details,
+        code: "E_SIGNATURE_INVALID",
+        reason: "invalid-signature",
+      });
+      throw new KernelError("E_SIGNATURE_INVALID", `${artifact} signature is invalid`, details);
+    }
+
+    this.emitPackageEvent("package.signature.verified", {
+      channel,
+      appId,
+      artifact,
+      stage,
+      keyId: signature.keyId,
+      alg: signature.alg,
+    });
+
+    return {
+      verified: true,
+      keyId: signature.keyId,
+      alg: signature.alg,
+    };
+  }
+
+  async handleSharedIpcInit(payload, from) {
+    if (from !== "shell") {
+      throw new KernelError("E_AUTH", "worker.ipc.shared.init is only accepted from shell principal");
+    }
+
+    if (this.runtimeMode.selected !== RUNTIME_MODE_PERFORMANCE) {
+      return {
+        enabled: false,
+        schema: SHARED_IPC_SCHEMA,
+        runtimeMode: this.getRuntimeModeState(),
+      };
+    }
+
+    if (this.sharedIpc.enabled) {
+      return {
+        enabled: true,
+        schema: SHARED_IPC_SCHEMA,
+        runtimeMode: this.getRuntimeModeState(),
+      };
+    }
+
+    const request = ensurePayloadObject(payload, "worker.ipc.shared.init");
+    const bootstrap = isPlainObject(request.bootstrap) ? request.bootstrap : request;
+
+    try {
+      this.sharedIpc.endpoint = createSharedIpcEndpoint(bootstrap, "worker");
+      this.sharedIpc.enabled = true;
+      this.runtimeMode.transport = "shared-memory";
+      this.emitEvent("runtime.ipc", {
+        event: "shared.init",
+        schema: SHARED_IPC_SCHEMA,
+        capacityBytes: this.sharedIpc.endpoint.capacityBytes,
+        runtimeMode: this.getRuntimeModeState(),
+      });
+      return {
+        enabled: true,
+        schema: SHARED_IPC_SCHEMA,
+        capacityBytes: this.sharedIpc.endpoint.capacityBytes,
+        runtimeMode: this.getRuntimeModeState(),
+      };
+    } catch (error) {
+      throw new KernelError("E_IPC_SHARED", "worker.ipc.shared.init failed", normalizeKernelError(error));
+    }
+  }
+
+  async handleSharedIpcNotify() {
+    if (!this.sharedIpc.enabled || !this.sharedIpc.endpoint) {
+      return 0;
+    }
+    const frames = this.sharedIpc.endpoint.inbound.drainFrames();
+    for (const frame of frames) {
+      const parsed = decodeSharedEnvelopeBytes(frame);
+      const envelope = assertEnvelope(parsed);
+      if (!isRequestEnvelope(envelope)) {
+        continue;
+      }
+      await this.handleEnvelope(envelope);
+    }
+    return frames.length;
+  }
+
   start() {
     if (this.started) {
       return;
@@ -789,6 +1323,8 @@ export class KernelRuntime {
       this.emitEvent("worker.ready", {
         protocol: "phase0.v1",
         bootSessionId: this.bootSessionId,
+        runtimeMode: this.getRuntimeModeState(),
+        signaturePolicy: this.describeSignaturePolicy(),
       });
     } catch (error) {
       this.emitWorkerError(normalizeKernelError(error));
@@ -973,6 +1509,16 @@ export class KernelRuntime {
       "E_PACKAGE_POINTER",
     );
     const moduleDigest = ensureSha256Digest(appEntry.module.digest, "pointer app module digest", "E_PACKAGE_POINTER");
+    const manifestSignature = normalizeOptionalSignatureMetadata(
+      appEntry.manifest,
+      "pointer app manifest signature",
+      "E_PACKAGE_POINTER",
+    );
+    const moduleSignature = normalizeOptionalSignatureMetadata(
+      appEntry.module,
+      "pointer app module signature",
+      "E_PACKAGE_POINTER",
+    );
     const manifestUrlRaw = ensureUrlString(appEntry.manifest.url, "pointer app manifest url", "E_PACKAGE_POINTER");
     const moduleUrlRaw = ensureUrlString(appEntry.module.url, "pointer app module url", "E_PACKAGE_POINTER");
     let manifestUrl;
@@ -990,6 +1536,10 @@ export class KernelRuntime {
       pointerUrl,
       manifestDigest,
       moduleDigest,
+      signatures: {
+        manifest: manifestSignature,
+        module: moduleSignature,
+      },
       manifestUrl,
       moduleUrl,
       updatedAt: typeof pointer.updatedAt === "string" ? pointer.updatedAt : null,
@@ -1048,6 +1598,8 @@ export class KernelRuntime {
     switch (method) {
       case "worker.ack":
         return this.handleWorkerAck(payload, from);
+      case "worker.ipc.shared.init":
+        return this.handleSharedIpcInit(payload, from);
       case "kernel.package.resolve":
         this.assertPrincipalRight(from, "proc", "inspect", method);
         return this.handlePackageResolve(payload);
@@ -1151,6 +1703,7 @@ export class KernelRuntime {
         manifestDigest: resolved.manifestDigest,
         moduleDigest: resolved.moduleDigest,
       },
+      signatures: cloneSerializable(resolved.signatures),
       cachePlan: {
         immutableUrls: [resolved.manifestUrl, resolved.moduleUrl],
         mutableUrls: [resolved.pointerUrl],
@@ -1207,6 +1760,25 @@ export class KernelRuntime {
           manifestAppId: validatedManifest.id,
         });
       }
+      const manifestSignature = resolved.signatures?.manifest ?? validatedManifest.signature ?? null;
+      const moduleSignature = resolved.signatures?.module ?? null;
+
+      await this.verifyArtifactSignature({
+        artifact: "manifest",
+        bytes: manifestBytes,
+        signature: manifestSignature,
+        channel: resolved.channel,
+        appId: resolved.appId,
+        stage: "install",
+      });
+      await this.verifyArtifactSignature({
+        artifact: "module",
+        bytes: moduleBytes,
+        signature: moduleSignature,
+        channel: resolved.channel,
+        appId: resolved.appId,
+        stage: "install",
+      });
 
       const installResult = await this.storage.installPackageArtifacts({
         channel: resolved.channel,
@@ -1220,12 +1792,14 @@ export class KernelRuntime {
             digest: resolved.manifestDigest,
             bytes: manifestBytes,
             sourceUrl: resolved.manifestUrl,
+            signature: manifestSignature,
           },
           {
             kind: "module",
             digest: resolved.moduleDigest,
             bytes: moduleBytes,
             sourceUrl: resolved.moduleUrl,
+            signature: moduleSignature,
           },
         ],
       });
@@ -1246,6 +1820,10 @@ export class KernelRuntime {
           appId: resolved.appId,
           manifestDigest: resolved.manifestDigest,
           moduleDigest: resolved.moduleDigest,
+        },
+        signatures: {
+          manifest: cloneSerializable(manifestSignature),
+          module: cloneSerializable(moduleSignature),
         },
         install: installResult.install,
         artifacts: installResult.artifacts,
@@ -1339,11 +1917,34 @@ export class KernelRuntime {
         manifestAppId: validatedManifest.id,
       });
     }
+    const manifestSignature = installRecord.manifestSignature ?? validatedManifest.signature ?? null;
+    const moduleSignature = installRecord.moduleSignature ?? null;
+
+    await this.verifyArtifactSignature({
+      artifact: "manifest",
+      bytes: manifestArtifact.bytes,
+      signature: manifestSignature,
+      channel: packageRef.channel,
+      appId: packageRef.appId,
+      stage: "spawn",
+    });
+    await this.verifyArtifactSignature({
+      artifact: "module",
+      bytes: moduleArtifact.bytes,
+      signature: moduleSignature,
+      channel: packageRef.channel,
+      appId: packageRef.appId,
+      stage: "spawn",
+    });
 
     return {
       installRecord,
       manifest: validatedManifest,
       wasmBytes: toArrayBuffer(moduleArtifact.bytes),
+      signatures: {
+        manifest: cloneSerializable(manifestSignature),
+        module: cloneSerializable(moduleSignature),
+      },
     };
   }
 
@@ -1433,6 +2034,7 @@ export class KernelRuntime {
         manifestDigest: `${SHA256_PREFIX}${packageRef.manifestDigest}`,
         moduleDigest: `${SHA256_PREFIX}${packageRef.moduleDigest}`,
       },
+      signatures: cloneSerializable(loadedPackage.signatures),
     });
 
     return {
@@ -1448,6 +2050,7 @@ export class KernelRuntime {
         manifestDigest: packageRef.manifestDigest,
         moduleDigest: packageRef.moduleDigest,
       },
+      signatures: cloneSerializable(loadedPackage.signatures),
     };
   }
 
@@ -2469,6 +3072,8 @@ export class KernelRuntime {
         activeHttpRequests: this.activeHttpRequests,
         activeSockets: this.wsConnections.size,
       },
+      runtimeMode: this.getRuntimeModeState(),
+      signaturePolicy: this.describeSignaturePolicy(),
       network: this.handleNetState(),
       storage: this.storage.getState(),
     };
@@ -2886,12 +3491,39 @@ export class KernelRuntime {
     }
   }
 
+  tryEmitSharedEnvelope(envelope) {
+    if (!this.sharedIpc.enabled || !this.sharedIpc.endpoint) {
+      return false;
+    }
+    if (!isSharedEnvelopeSerializable(envelope)) {
+      return false;
+    }
+
+    let bytes;
+    try {
+      bytes = encodeSharedEnvelope(envelope);
+    } catch (_error) {
+      return false;
+    }
+
+    const wrote = this.sharedIpc.endpoint.outbound.tryWrite(bytes);
+    if (!wrote) {
+      return false;
+    }
+
+    this.postMessage(SHARED_NOTIFY_MESSAGE);
+    return true;
+  }
+
   emitEnvelope(envelope) {
+    if (this.tryEmitSharedEnvelope(envelope)) {
+      return;
+    }
     this.postMessage(envelope);
   }
 
   assertBootSequence(method) {
-    if (method === "worker.ack") {
+    if (method === "worker.ack" || method === "worker.ipc.shared.init") {
       return;
     }
 

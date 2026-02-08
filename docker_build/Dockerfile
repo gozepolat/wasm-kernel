@@ -16,6 +16,7 @@ RUN npm test
 FROM python:3.12-alpine AS runtime
 WORKDIR /srv/web
 COPY --from=build /workspace/dist ./dist
+COPY docker_build/serve.py ./serve.py
 
 EXPOSE 8080
-CMD ["python3", "-m", "http.server", "8080", "--directory", "dist"]
+CMD ["python3", "/srv/web/serve.py"]

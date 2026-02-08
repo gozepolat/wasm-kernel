@@ -1,0 +1,12 @@
+# Performance mode headers for dedicated runtime origin (for example: perf.example.com)
+# Apply these only to the isolated runtime hostname so non-isolated integrations stay unaffected.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+
+/channels/*
+  Cache-Control: public, max-age=60, must-revalidate
+
+/apps/sha256/*
+  Cache-Control: public, max-age=31536000, immutable

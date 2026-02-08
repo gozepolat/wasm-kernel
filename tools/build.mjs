@@ -15,6 +15,7 @@ async function build() {
   await mkdir(resolve(distDir, "shell"), { recursive: true });
 
   await cp(resolve(rootDir, "src/shell/loader.js"), resolve(distDir, "shell/loader.js"));
+  await cp(resolve(rootDir, "src/shell/windowing.js"), resolve(distDir, "shell/windowing.js"));
   await cp(resolve(rootDir, "src/shell/service-worker.js"), resolve(distDir, "service-worker.js"));
   await copyTree(resolve(rootDir, "src/shared"), resolve(distDir, "shared"));
   await copyTree(resolve(rootDir, "src/worker"), resolve(distDir, "worker"));

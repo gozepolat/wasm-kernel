@@ -10,12 +10,13 @@ MODE="${1:-loop}"
 
 usage() {
   cat <<EOF
-Usage: ./run.sh [loop|test|build|serve|clean]
+Usage: ./run.sh [loop|test|build|serve|serve-performance|clean]
 
   loop   Build and run smoke tests in Docker (default)
   test   Alias for loop
   build  Build dist locally inside a disposable Node container
   serve  Build runtime image and serve dist on http://localhost:${PORT}
+  serve-performance  Serve dist with COOP/COEP headers for performance mode on http://localhost:${PORT}
   clean  Remove local dist output
 EOF
 }
@@ -72,7 +73,7 @@ case "${MODE}" in
       node:22-alpine \
       npm run build
     ;;
-  serve)
+  serve|serve-performance)
     echo "[run.sh] building runtime image and starting server"
     docker_build_runtime_stage
     SERVE_PORT="${PORT}"
@@ -86,7 +87,15 @@ case "${MODE}" in
       SERVE_PORT="${ALT_PORT}"
     fi
     echo "[run.sh] serving on http://localhost:${SERVE_PORT}"
-    docker run --rm -p "${SERVE_PORT}:8080" "${IMAGE_NAME}:runtime"
+    if [ "${MODE}" = "serve-performance" ]; then
+      echo "[run.sh] enabling COOP/COEP headers (performance mode)"
+      docker run --rm \
+        -e WEB_KERNEL_PERF_HEADERS=1 \
+        -p "${SERVE_PORT}:8080" \
+        "${IMAGE_NAME}:runtime"
+    else
+      docker run --rm -p "${SERVE_PORT}:8080" "${IMAGE_NAME}:runtime"
+    fi
     ;;
   clean)
     echo "[run.sh] removing dist"

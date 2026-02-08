@@ -14,7 +14,8 @@
         --ink: #162231;
         --muted: #4b5f77;
         --line: #c3d4e7;
-        --card: rgba(255, 255, 255, 0.82);
+        --line-strong: #97b1cd;
+        --card: rgba(255, 255, 255, 0.84);
         --accent: #005c8c;
         --accent-2: #0f7b5f;
         --warn: #9c2f1f;
@@ -33,7 +34,7 @@
       }
 
       main {
-        max-width: 1060px;
+        max-width: 1120px;
         margin: 0 auto;
         padding: 1.75rem 1.25rem 2.25rem;
       }
@@ -41,6 +42,18 @@
       h1 {
         margin: 0;
         font-size: 1.95rem;
+      }
+
+      h2 {
+        margin: 0 0 0.7rem;
+        font-size: 1.06rem;
+      }
+
+      h3 {
+        margin: 0;
+        font-size: 0.92rem;
+        font-weight: 600;
+        color: #23354a;
       }
 
       .subtitle {
@@ -114,11 +127,6 @@
         }
       }
 
-      h2 {
-        margin: 0 0 0.7rem;
-        font-size: 1.06rem;
-      }
-
       label {
         display: grid;
         gap: 0.25rem;
@@ -156,6 +164,10 @@
         background: var(--accent-2);
       }
 
+      button.warn {
+        background: #8d3421;
+      }
+
       button:disabled {
         opacity: 0.42;
         cursor: not-allowed;
@@ -167,8 +179,39 @@
         font-size: 0.9rem;
       }
 
+      .window-list {
+        display: grid;
+        gap: 0.55rem;
+      }
+
+      .window-card {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 0.65rem;
+        background: rgba(255, 255, 255, 0.78);
+      }
+
+      .window-card[data-active="true"] {
+        border-color: var(--line-strong);
+        box-shadow: 0 0 0 1px rgba(151, 177, 205, 0.45);
+      }
+
+      .window-card p {
+        margin: 0.2rem 0;
+        font-size: 0.88rem;
+      }
+
+      .window-card .actions {
+        margin-top: 0.45rem;
+      }
+
+      .session-panes {
+        display: grid;
+        gap: 0.6rem;
+      }
+
       pre {
-        margin: 0.75rem 0 0;
+        margin: 0.55rem 0 0;
         min-height: 140px;
         max-height: 40vh;
         overflow-y: auto;
@@ -180,6 +223,14 @@
         font-size: 0.88rem;
       }
 
+      #window-ipc-output {
+        min-height: 120px;
+      }
+
+      #window-log-output {
+        min-height: 180px;
+      }
+
       #console {
         min-height: 260px;
         margin-top: 0.9rem;
@@ -189,7 +240,7 @@
   <body>
     <main>
       <h1>Web Kernel Playground</h1>
-      <p class="subtitle">Single-worker baseline + Phase 4 HTTP/WebSocket capability debugging.</p>
+      <p class="subtitle">Single-worker baseline + optional Phase 5 windowing/signature/performance controls.</p>
 
       <section class="card status-card">
         <p id="status" data-state="booting">Booting kernel worker...</p>
@@ -199,6 +250,8 @@
           <p>Net App: <strong id="net-instance-state">none</strong></p>
           <p>WS Conn: <strong id="ws-state">disconnected</strong></p>
           <p>Artifact: <strong id="artifact-state">unloaded</strong></p>
+          <p>Runtime Mode: <strong id="runtime-mode">baseline</strong></p>
+          <p>IPC Transport: <strong id="ipc-mode">postMessage</strong></p>
         </div>
         <div class="actions">
           <button id="ping-btn" type="button" disabled>Send Ping</button>
@@ -210,6 +263,34 @@
           <button id="handles-btn" type="button" disabled>List Net Handles</button>
           <button id="net-state-btn" type="button" disabled>Inspect Net State</button>
         </div>
+      </section>
+
+      <section class="grid">
+        <article class="card">
+          <h2>Window Sessions</h2>
+          <div class="actions">
+            <button id="open-ping-window-btn" type="button" disabled>Open Ping Window</button>
+            <button id="open-net-window-btn" type="button" class="alt" disabled>Open Net Window</button>
+            <button id="reset-layout-btn" type="button" class="warn" disabled>Reset Layout</button>
+          </div>
+          <p class="hint">Shell-only session model (`open`, `focus`, `close`) mapped onto existing kernel instance ids.</p>
+          <div id="window-list" class="window-list" aria-live="polite"></div>
+        </article>
+
+        <article class="card">
+          <h2>Focused Session</h2>
+          <p id="window-focus-summary" class="hint">No session selected.</p>
+          <div class="session-panes">
+            <div>
+              <h3>IPC Status</h3>
+              <pre id="window-ipc-output" aria-live="polite">No IPC data.</pre>
+            </div>
+            <div>
+              <h3>Session Logs</h3>
+              <pre id="window-log-output" aria-live="polite">No session logs.</pre>
+            </div>
+          </div>
+        </article>
       </section>
 
       <section class="grid">
@@ -251,7 +332,7 @@
           <div class="actions">
             <button id="http-send-btn" type="button" disabled>Send HTTP Request</button>
           </div>
-          <p class="hint">Use `demo.net-debug` app for public endpoint tests.</p>
+          <p class="hint">Use a focused net session for capability-gated HTTP requests.</p>
         </article>
 
         <article class="card">
@@ -284,7 +365,7 @@
             <button id="ws-recv-btn" type="button" disabled>Recv</button>
             <button id="ws-close-btn" type="button" disabled>Close</button>
           </div>
-          <p class="ws-state">Use `Recv` to drain queued WS frames from kernel mailbox.</p>
+          <p class="ws-state">Use `Recv` to drain queued WS frames from the focused net session.</p>
         </article>
       </section>
 

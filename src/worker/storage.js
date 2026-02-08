@@ -4,7 +4,7 @@ const TEXT_DECODER = new TextDecoder();
 const STORAGE_EXPORT_SCHEMA = "web-kernel.data.export";
 const STORAGE_EXPORT_VERSION = 1;
 const PACKAGE_INDEX_SCHEMA = "web-kernel.package-index";
-const PACKAGE_INDEX_VERSION = 1;
+const PACKAGE_INDEX_VERSION = 2;
 const PACKAGE_INDEX_PATH = "/meta/install-index.json";
 const ARTIFACT_KIND_TO_FILENAME = Object.freeze({
   manifest: "manifest.json",
@@ -138,6 +138,48 @@ function ensureArtifactKind(value, fieldName, code = "E_PACKAGE") {
   return kind;
 }
 
+function normalizeSignatureAlgorithm(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.toUpperCase();
+  if (normalized === "HS256" || normalized === "HMAC-SHA256") {
+    return "HS256";
+  }
+  return null;
+}
+
+function normalizeStoredSignature(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (typeof value.sig !== "string" || value.sig.length === 0) {
+    return null;
+  }
+  if (typeof value.keyId !== "string" || value.keyId.length === 0) {
+    return null;
+  }
+  const alg = normalizeSignatureAlgorithm(value.alg);
+  if (!alg) {
+    return null;
+  }
+  return {
+    sig: value.sig,
+    keyId: value.keyId,
+    alg,
+  };
+}
+
+function signaturesEqual(left, right) {
+  if (!left && !right) {
+    return true;
+  }
+  if (!left || !right) {
+    return false;
+  }
+  return left.sig === right.sig && left.keyId === right.keyId && left.alg === right.alg;
+}
+
 function artifactFilename(kind) {
   return ARTIFACT_KIND_TO_FILENAME[kind];
 }
@@ -166,7 +208,8 @@ function normalizePackageIndexSnapshot(raw, now) {
   if (!isPlainObject(raw)) {
     return empty;
   }
-  if (raw.schema !== PACKAGE_INDEX_SCHEMA || raw.version !== PACKAGE_INDEX_VERSION) {
+  const rawVersion = raw.version;
+  if (raw.schema !== PACKAGE_INDEX_SCHEMA || (rawVersion !== 1 && rawVersion !== PACKAGE_INDEX_VERSION)) {
     return empty;
   }
 
@@ -200,6 +243,7 @@ function normalizePackageIndexSnapshot(raw, now) {
             ? value.installedAt
             : empty.updatedAt,
         sourceUrl: typeof value.sourceUrl === "string" && value.sourceUrl.length > 0 ? value.sourceUrl : null,
+        signature: normalizeStoredSignature(value.signature),
       };
     }
   }
@@ -241,6 +285,8 @@ function normalizePackageIndexSnapshot(raw, now) {
         manifestUrl:
           typeof value.manifestUrl === "string" && value.manifestUrl.length > 0 ? value.manifestUrl : null,
         moduleUrl: typeof value.moduleUrl === "string" && value.moduleUrl.length > 0 ? value.moduleUrl : null,
+        manifestSignature: normalizeStoredSignature(value.manifestSignature),
+        moduleSignature: normalizeStoredSignature(value.moduleSignature),
         installedAt:
           typeof value.installedAt === "string" && value.installedAt.length > 0
             ? value.installedAt
@@ -1571,6 +1617,13 @@ export class StorageController {
       }
       seenArtifactKeys.add(artifactKey);
       const bytes = ensureUint8Array(artifact.bytes, "artifact bytes");
+      let signature = null;
+      if (artifact.signature !== undefined && artifact.signature !== null) {
+        signature = normalizeStoredSignature(artifact.signature);
+        if (!signature) {
+          throw createStorageError("E_PACKAGE", `Package artifact signature is invalid: ${artifactKey}`);
+        }
+      }
       artifacts.push({
         kind,
         digest,
@@ -1578,6 +1631,7 @@ export class StorageController {
         path: packageArtifactPath(kind, digest),
         sourceUrl:
           typeof artifact.sourceUrl === "string" && artifact.sourceUrl.length > 0 ? artifact.sourceUrl : null,
+        signature,
       });
     }
 
@@ -1589,10 +1643,14 @@ export class StorageController {
 
     const installKey = packageInstallKey(channel, appId);
     const existingInstall = this.packageIndex.installs[installKey] ?? null;
+    const existingSignaturesMatch =
+      signaturesEqual(existingInstall?.manifestSignature ?? null, manifestArtifact.signature ?? null) &&
+      signaturesEqual(existingInstall?.moduleSignature ?? null, moduleArtifact.signature ?? null);
     const installHasRequiredDigests =
       existingInstall &&
       existingInstall.manifestDigest === manifestArtifact.digest &&
-      existingInstall.moduleDigest === moduleArtifact.digest;
+      existingInstall.moduleDigest === moduleArtifact.digest &&
+      existingSignaturesMatch;
     if (installHasRequiredDigests) {
       const pkgMount = this.mounts.get("pkg");
       if (!pkgMount) {
@@ -1612,6 +1670,7 @@ export class StorageController {
             size: artifact.bytes.byteLength,
             reused: true,
             sourceUrl: artifact.sourceUrl,
+            signature: cloneSnapshot(artifact.signature),
           })),
           reusedAll: true,
           persisted: false,
@@ -1649,7 +1708,8 @@ export class StorageController {
       }
 
       const indexKey = `${artifact.kind}:${artifact.digest}`;
-      if (!nextIndex.artifacts[indexKey]) {
+      const existingArtifactEntry = nextIndex.artifacts[indexKey];
+      if (!existingArtifactEntry) {
         nextIndex.artifacts[indexKey] = {
           key: indexKey,
           kind: artifact.kind,
@@ -1658,6 +1718,19 @@ export class StorageController {
           size: artifact.bytes.byteLength,
           installedAt: timestamp,
           sourceUrl: artifact.sourceUrl,
+          signature: cloneSnapshot(artifact.signature),
+        };
+        changed = true;
+      } else if (
+        existingArtifactEntry.size !== artifact.bytes.byteLength ||
+        existingArtifactEntry.sourceUrl !== artifact.sourceUrl ||
+        !signaturesEqual(existingArtifactEntry.signature, artifact.signature)
+      ) {
+        nextIndex.artifacts[indexKey] = {
+          ...existingArtifactEntry,
+          size: artifact.bytes.byteLength,
+          sourceUrl: artifact.sourceUrl,
+          signature: cloneSnapshot(artifact.signature),
         };
         changed = true;
       }
@@ -1669,6 +1742,7 @@ export class StorageController {
         size: artifact.bytes.byteLength,
         reused,
         sourceUrl: artifact.sourceUrl,
+        signature: cloneSnapshot(artifact.signature),
       });
     }
 
@@ -1684,6 +1758,8 @@ export class StorageController {
       pointerUrl: typeof pointerUrl === "string" && pointerUrl.length > 0 ? pointerUrl : null,
       manifestUrl: typeof manifestUrl === "string" && manifestUrl.length > 0 ? manifestUrl : null,
       moduleUrl: typeof moduleUrl === "string" && moduleUrl.length > 0 ? moduleUrl : null,
+      manifestSignature: cloneSnapshot(manifestArtifact.signature),
+      moduleSignature: cloneSnapshot(moduleArtifact.signature),
       installedAt: previousInstall?.installedAt ?? timestamp,
       totalSize,
     };
@@ -1695,6 +1771,8 @@ export class StorageController {
       previousInstall.pointerUrl !== nextInstall.pointerUrl ||
       previousInstall.manifestUrl !== nextInstall.manifestUrl ||
       previousInstall.moduleUrl !== nextInstall.moduleUrl ||
+      !signaturesEqual(previousInstall.manifestSignature, nextInstall.manifestSignature) ||
+      !signaturesEqual(previousInstall.moduleSignature, nextInstall.moduleSignature) ||
       previousInstall.totalSize !== nextInstall.totalSize;
     if (installChanged) {
       nextInstall.installedAt = timestamp;

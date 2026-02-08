@@ -1,4 +1,12 @@
 import { assertEnvelope, createEnvelope, nextRequestId } from "../shared/ipc.js";
+import {
+  createSharedIpcBootstrap,
+  createSharedIpcEndpoint,
+  decodeSharedEnvelopeBytes,
+  encodeSharedEnvelope,
+  isSharedEnvelopeSerializable,
+} from "../shared/shared-memory-ipc.js";
+import { createDefaultLayout, parseStoredLayout, serializeLayout, WindowSessionModel } from "./windowing.js";
 
 const statusNode = document.getElementById("status");
 const workerCountNode = document.getElementById("worker-count");
@@ -6,6 +14,9 @@ const instanceNode = document.getElementById("instance-state");
 const netInstanceNode = document.getElementById("net-instance-state");
 const wsStateNode = document.getElementById("ws-state");
 const artifactNode = document.getElementById("artifact-state");
+const runtimeModeNode = document.getElementById("runtime-mode");
+const ipcModeNode = document.getElementById("ipc-mode");
+
 const pingButton = document.getElementById("ping-btn");
 const spawnNetButton = document.getElementById("spawn-net-btn");
 const handlesButton = document.getElementById("handles-btn");
@@ -15,6 +26,9 @@ const wsConnectButton = document.getElementById("ws-connect-btn");
 const wsSendButton = document.getElementById("ws-send-btn");
 const wsRecvButton = document.getElementById("ws-recv-btn");
 const wsCloseButton = document.getElementById("ws-close-btn");
+const openPingWindowButton = document.getElementById("open-ping-window-btn");
+const openNetWindowButton = document.getElementById("open-net-window-btn");
+const resetLayoutButton = document.getElementById("reset-layout-btn");
 
 const netAppIdInput = document.getElementById("net-app-id");
 const httpUrlInput = document.getElementById("http-url");
@@ -29,6 +43,11 @@ const wsProtocolsInput = document.getElementById("ws-protocols");
 const wsTimeoutInput = document.getElementById("ws-timeout");
 const wsMessageInput = document.getElementById("ws-message");
 
+const windowListNode = document.getElementById("window-list");
+const windowFocusSummaryNode = document.getElementById("window-focus-summary");
+const windowIpcOutputNode = document.getElementById("window-ipc-output");
+const windowLogOutputNode = document.getElementById("window-log-output");
+
 const consoleNode = document.getElementById("console");
 const inspectOutputNode = document.getElementById("inspect-output");
 
@@ -36,16 +55,37 @@ const DEFAULT_CHANNEL = "stable";
 const DEFAULT_PING_APP_ID = "demo.ping-logger";
 const DEFAULT_NET_DEBUG_APP_ID = "demo.net-debug";
 const BOOT_CACHE_URLS = ["/", "/index.html", "/shell/loader.js", "/worker/kernel.worker.js", "/shared/ipc.js"];
+const SHELL_LAYOUT_STORAGE_PATH = "/data/shell/layout.v1.json";
+const LAYOUT_SAVE_DEBOUNCE_MS = 220;
+
+const urlParams = new URL(window.location.href).searchParams;
+const requestedRuntimeMode = urlParams.get("mode") === "performance" ? "performance" : "baseline";
 
 const state = {
   worker: null,
   kernelReady: false,
-  pingInstanceId: null,
-  netInstanceId: null,
-  netWsConnectionId: null,
   pending: new Map(),
   pingCount: 0,
   serviceWorkerRegistration: null,
+  layoutSaveTimer: null,
+  isRestoringLayout: false,
+  runtimeMode: {
+    requested: requestedRuntimeMode,
+    selected: "baseline",
+    transport: "postMessage",
+    crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
+    reason: null,
+  },
+  sharedIpc: {
+    enabled: false,
+    endpoint: null,
+  },
+  windowModel: new WindowSessionModel({
+    layout: createDefaultLayout({
+      channel: DEFAULT_CHANNEL,
+      pingAppId: DEFAULT_PING_APP_ID,
+    }),
+  }),
 };
 
 function appendLog(source, message, level = "info") {
@@ -88,6 +128,17 @@ function parseProtocols(value) {
     .filter((part) => part.length > 0);
 }
 
+function getKernelErrorCode(error) {
+  if (!error || typeof error.message !== "string") {
+    return null;
+  }
+  const index = error.message.indexOf(":");
+  if (index <= 0) {
+    return null;
+  }
+  return error.message.slice(0, index).trim();
+}
+
 function getActiveNetAppId() {
   const appId = netAppIdInput.value.trim();
   if (appId.length > 0) {
@@ -96,37 +147,170 @@ function getActiveNetAppId() {
   return DEFAULT_NET_DEBUG_APP_ID;
 }
 
-function requireNetInstanceId() {
-  if (!state.netInstanceId) {
-    throw new Error("Spawn a net app instance first");
+function updateRuntimeModeNodes() {
+  if (state.runtimeMode.selected !== state.runtimeMode.requested) {
+    runtimeModeNode.textContent = `${state.runtimeMode.selected} (requested ${state.runtimeMode.requested})`;
+  } else {
+    runtimeModeNode.textContent = state.runtimeMode.selected;
   }
-  return state.netInstanceId;
+  ipcModeNode.textContent = state.runtimeMode.transport;
 }
 
-function requireNetWsConnectionId() {
-  if (!state.netWsConnectionId) {
-    throw new Error("Connect a WebSocket first");
-  }
-  return state.netWsConnectionId;
+function summarizeNetEvent(payload) {
+  const eventName = payload?.event ?? "event";
+  const code = payload?.code ? ` (${payload.code})` : "";
+  const conn = payload?.connectionId ? ` [${payload.connectionId}]` : "";
+  return `${eventName}${code}${conn}`;
 }
 
-function updateNetUiState() {
+function formatSessionLogLine(entry) {
+  const at = typeof entry?.timestamp === "string" ? entry.timestamp : new Date().toISOString();
+  const source = typeof entry?.source === "string" ? entry.source : "session";
+  const level = typeof entry?.level === "string" ? entry.level : "info";
+  const message = typeof entry?.message === "string" ? entry.message : "";
+  return `[${at}] [${source}] [${level}] ${message}`;
+}
+
+function refreshDerivedSessionState() {
+  const sessions = state.windowModel.listSessions();
+  const pingSession = sessions.find(
+    (session) =>
+      session.role === "ping" &&
+      typeof session.instanceId === "string" &&
+      session.instanceId.length > 0 &&
+      session.status === "running",
+  );
+
+  const focusedSession = state.windowModel.getActiveSession();
+  const focusedNetSession =
+    focusedSession &&
+    focusedSession.supportsNet &&
+    typeof focusedSession.instanceId === "string" &&
+    focusedSession.instanceId.length > 0 &&
+    focusedSession.status === "running"
+      ? focusedSession
+      : null;
+
+  instanceNode.textContent = pingSession ? `${pingSession.instanceId} (${pingSession.status})` : "none";
+  netInstanceNode.textContent = focusedNetSession ? focusedNetSession.instanceId : "none";
+  wsStateNode.textContent = focusedNetSession?.wsConnectionId ?? "disconnected";
+
   const hasKernel = state.kernelReady;
-  const hasNetInstance = hasKernel && typeof state.netInstanceId === "string";
-  const hasWs = hasNetInstance && typeof state.netWsConnectionId === "string";
+  const hasFocusedNet = Boolean(focusedNetSession);
+  const hasFocusedWs = hasFocusedNet && typeof focusedNetSession.wsConnectionId === "string";
 
-  pingButton.disabled = !hasKernel || !state.pingInstanceId;
+  pingButton.disabled = !hasKernel || !pingSession;
   spawnNetButton.disabled = !hasKernel;
-  handlesButton.disabled = !hasNetInstance;
+  handlesButton.disabled = !hasFocusedNet;
   netStateButton.disabled = !hasKernel;
-  httpSendButton.disabled = !hasNetInstance;
-  wsConnectButton.disabled = !hasNetInstance;
-  wsSendButton.disabled = !hasWs;
-  wsRecvButton.disabled = !hasWs;
-  wsCloseButton.disabled = !hasWs;
+  httpSendButton.disabled = !hasFocusedNet;
+  wsConnectButton.disabled = !hasFocusedNet;
+  wsSendButton.disabled = !hasFocusedWs;
+  wsRecvButton.disabled = !hasFocusedWs;
+  wsCloseButton.disabled = !hasFocusedWs;
 
-  netInstanceNode.textContent = state.netInstanceId ?? "none";
-  wsStateNode.textContent = state.netWsConnectionId ?? "disconnected";
+  openPingWindowButton.disabled = !hasKernel;
+  openNetWindowButton.disabled = !hasKernel;
+  resetLayoutButton.disabled = !hasKernel;
+
+  const focused = state.windowModel.getActiveSession();
+  artifactNode.textContent = focused ? `${focused.appId}@${focused.channel}` : "unloaded";
+}
+
+function renderFocusedSessionPanes() {
+  const focused = state.windowModel.getActiveSession();
+  if (!focused) {
+    windowFocusSummaryNode.textContent = "No session selected.";
+    windowIpcOutputNode.textContent = "No IPC data.";
+    windowLogOutputNode.textContent = "No session logs.";
+    return;
+  }
+
+  windowFocusSummaryNode.textContent = `${focused.title} (${focused.appId}) · ${focused.status}${
+    focused.instanceId ? ` · ${focused.instanceId}` : ""
+  }`;
+
+  windowIpcOutputNode.textContent = safeStringify({
+    sessionId: focused.sessionId,
+    instanceId: focused.instanceId,
+    status: focused.status,
+    capabilities: focused.capabilities,
+    wsConnectionId: focused.wsConnectionId,
+    ipc: focused.ipc,
+  });
+
+  if (focused.logEntries.length === 0) {
+    windowLogOutputNode.textContent = "No session logs.";
+    return;
+  }
+
+  windowLogOutputNode.textContent = focused.logEntries.map((entry) => formatSessionLogLine(entry)).join("\n");
+  windowLogOutputNode.scrollTop = windowLogOutputNode.scrollHeight;
+}
+
+function renderWindowList() {
+  windowListNode.textContent = "";
+  const sessions = state.windowModel.listSessions();
+  if (sessions.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "No windows. Open a ping or net session.";
+    windowListNode.appendChild(empty);
+    return;
+  }
+
+  for (const session of sessions) {
+    const card = document.createElement("article");
+    card.className = "window-card";
+    card.dataset.active = String(state.windowModel.activeSessionId === session.sessionId);
+
+    const title = document.createElement("h3");
+    title.textContent = `${session.title} (${session.role})`;
+    card.appendChild(title);
+
+    const summary = document.createElement("p");
+    summary.textContent = `${session.appId} · ${session.status}${
+      session.instanceId ? ` · ${session.instanceId}` : ""
+    }`;
+    card.appendChild(summary);
+
+    const ipc = document.createElement("p");
+    const lastEvent = session.ipc.lastEvent ?? session.ipc.lastAction ?? "none";
+    ipc.textContent = `IPC: ${lastEvent}${session.ipc.lastError ? ` · ${session.ipc.lastError}` : ""}`;
+    card.appendChild(ipc);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const focusButton = document.createElement("button");
+    focusButton.type = "button";
+    focusButton.textContent = "Focus";
+    focusButton.disabled = state.windowModel.activeSessionId === session.sessionId;
+    focusButton.addEventListener("click", () => {
+      state.windowModel.focusSession(session.sessionId);
+      renderWindowState();
+      scheduleLayoutPersist("focus");
+    });
+    actions.appendChild(focusButton);
+
+    const closeButton = document.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "warn";
+    closeButton.textContent = "Close";
+    closeButton.addEventListener("click", () => {
+      void closeWindowSession(session.sessionId);
+    });
+    actions.appendChild(closeButton);
+
+    card.appendChild(actions);
+    windowListNode.appendChild(card);
+  }
+}
+
+function renderWindowState() {
+  renderWindowList();
+  renderFocusedSessionPanes();
+  refreshDerivedSessionState();
 }
 
 function showBootError(code, message) {
@@ -134,10 +318,11 @@ function showBootError(code, message) {
   appendLog("shell", `boot error ${code}: ${message}`, "error");
 
   state.kernelReady = false;
-  state.pingInstanceId = null;
-  state.netInstanceId = null;
-  state.netWsConnectionId = null;
-  updateNetUiState();
+  state.sharedIpc.enabled = false;
+  state.sharedIpc.endpoint = null;
+  state.runtimeMode.transport = "postMessage";
+  updateRuntimeModeNodes();
+  renderWindowState();
 }
 
 function settlePendingResponse(envelope) {
@@ -164,7 +349,51 @@ function settlePendingResponse(envelope) {
   return true;
 }
 
-function sendRequest(method, payload, transfer = [], timeoutMs = 8000) {
+function trySendEnvelopeViaShared(envelope) {
+  if (!state.sharedIpc.enabled || !state.sharedIpc.endpoint) {
+    return false;
+  }
+  if (!isSharedEnvelopeSerializable(envelope)) {
+    return false;
+  }
+
+  let bytes;
+  try {
+    bytes = encodeSharedEnvelope(envelope);
+  } catch {
+    return false;
+  }
+
+  const wrote = state.sharedIpc.endpoint.outbound.tryWrite(bytes);
+  if (!wrote) {
+    return false;
+  }
+
+  state.worker?.postMessage({ type: "IPC_SHARED_NOTIFY" });
+  return true;
+}
+
+function drainSharedInboundEnvelopes() {
+  if (!state.sharedIpc.enabled || !state.sharedIpc.endpoint) {
+    return;
+  }
+
+  const frames = state.sharedIpc.endpoint.inbound.drainFrames();
+  for (const frame of frames) {
+    try {
+      const envelope = assertEnvelope(decodeSharedEnvelopeBytes(frame));
+      if (typeof envelope.requestId === "string" && settlePendingResponse(envelope)) {
+        continue;
+      }
+      handleKernelEvent(envelope);
+    } catch (error) {
+      showBootError("E_PROTOCOL", error.message);
+      return;
+    }
+  }
+}
+
+function sendRequest(method, payload, transfer = [], timeoutMs = 8000, options = {}) {
   if (!state.worker) {
     return Promise.reject(new Error("Kernel worker is not initialized"));
   }
@@ -190,6 +419,10 @@ function sendRequest(method, payload, transfer = [], timeoutMs = 8000) {
       timeoutId,
     });
 
+    const forcePostMessage = options.forcePostMessage === true;
+    if (!forcePostMessage && transfer.length === 0 && trySendEnvelopeViaShared(envelope)) {
+      return;
+    }
     state.worker.postMessage(envelope, transfer);
   });
 }
@@ -257,6 +490,13 @@ async function warmServiceWorkerCache(cachePlan) {
   appendLog("shell", `requested cache warm (${immutableUrls.length} immutable assets)`);
 }
 
+function markSessionIpc(session, patch) {
+  if (!session || typeof session.instanceId !== "string" || session.instanceId.length === 0) {
+    return;
+  }
+  state.windowModel.recordIpcByInstance(session.instanceId, patch);
+}
+
 async function installPackage(channel, appId) {
   appendLog("shell", `installing ${appId} from ${channel}`);
   const installResult = await sendRequest("kernel.package.install", { channel, appId });
@@ -290,87 +530,429 @@ async function spawnApp(channel, appId) {
   };
 }
 
-async function spawnNetApp() {
+async function persistLayoutNow(reason = "update") {
+  if (!state.kernelReady || state.isRestoringLayout) {
+    return;
+  }
+
+  const layoutDoc = state.windowModel.toLayoutDocument();
+  try {
+    await sendRequest("kernel.fs.write", {
+      path: SHELL_LAYOUT_STORAGE_PATH,
+      encoding: "utf8",
+      data: serializeLayout(layoutDoc),
+    });
+    appendLog("shell", `layout persisted (${reason})`);
+  } catch (error) {
+    appendLog("shell", `layout persist failed (${reason}): ${error.message}`, "warn");
+  }
+}
+
+function scheduleLayoutPersist(reason = "update") {
+  if (!state.kernelReady || state.isRestoringLayout) {
+    return;
+  }
+  clearTimeout(state.layoutSaveTimer);
+  state.layoutSaveTimer = setTimeout(() => {
+    void persistLayoutNow(reason);
+  }, LAYOUT_SAVE_DEBOUNCE_MS);
+}
+
+async function loadPersistedLayout() {
+  const fallbackLayout = createDefaultLayout({
+    channel: DEFAULT_CHANNEL,
+    pingAppId: DEFAULT_PING_APP_ID,
+  });
+
+  let loadedText = "";
+  try {
+    const readResult = await sendRequest("kernel.fs.read", {
+      path: SHELL_LAYOUT_STORAGE_PATH,
+      encoding: "utf8",
+    });
+    loadedText = readResult.data;
+  } catch (error) {
+    const code = getKernelErrorCode(error);
+    if (code !== "E_FS_NOT_FOUND") {
+      appendLog("shell", `layout read failed: ${error.message}`, "warn");
+    }
+  }
+
+  const parsed = parseStoredLayout(loadedText, {
+    fallbackLayout,
+  });
+
+  state.windowModel.loadLayout(parsed.layout);
+  if (parsed.resetReason) {
+    appendLog("shell", `layout reset due to corrupt state: ${parsed.resetReason}`, "warn");
+    await persistLayoutNow("reset-corrupt");
+  }
+}
+
+function makeIntentFromSession(session) {
+  return {
+    sessionId: session.sessionId,
+    channel: session.channel,
+    appId: session.appId,
+    title: session.title,
+    role: session.role,
+    supportsNet: session.supportsNet,
+    restore: session.restore,
+  };
+}
+
+async function openWindowSession(intent, { sessionId = null, activate = true, persist = true } = {}) {
+  if (!state.kernelReady) {
+    throw new Error("Kernel is not ready");
+  }
+
+  const normalizedIntent = {
+    channel: typeof intent.channel === "string" && intent.channel.length > 0 ? intent.channel : DEFAULT_CHANNEL,
+    appId: intent.appId,
+    title: intent.title ?? intent.appId,
+    role: intent.role ?? "custom",
+    supportsNet: intent.supportsNet === true,
+    restore: intent.restore !== false,
+  };
+
+  const session = state.windowModel.openSession(normalizedIntent, {
+    sessionId,
+    activate,
+  });
+  renderWindowState();
+  if (persist) {
+    scheduleLayoutPersist("open");
+  }
+
+  try {
+    const result = await spawnApp(normalizedIntent.channel, normalizedIntent.appId);
+    state.windowModel.attachInstance(session.sessionId, result.spawn.instanceId, {
+      capabilities: result.spawn.capabilities,
+      status: result.spawn.status,
+    });
+
+    markSessionIpc(state.windowModel.getSession(session.sessionId), {
+      lastAction: "spawn",
+      lastEvent: "spawn.success",
+      lastError: null,
+      packageRef: result.install.packageRef,
+    });
+
+    appendLog("shell", `window opened ${session.sessionId} -> ${result.spawn.instanceId}`);
+    renderWindowState();
+    if (persist) {
+      scheduleLayoutPersist("open-complete");
+    }
+    return state.windowModel.getSession(session.sessionId);
+  } catch (error) {
+    state.windowModel.markSessionError(session.sessionId, error.message);
+    appendLog("shell", `window open failed (${session.sessionId}): ${error.message}`, "error");
+    renderWindowState();
+    if (persist) {
+      scheduleLayoutPersist("open-error");
+    }
+    throw error;
+  }
+}
+
+async function closeWindowSession(sessionId) {
+  const session = state.windowModel.getSession(sessionId);
+  if (!session) {
+    return;
+  }
+
+  if (typeof session.instanceId === "string" && session.instanceId.length > 0 && state.kernelReady) {
+    try {
+      await sendRequest("kernel.stop", {
+        instanceId: session.instanceId,
+      });
+      appendLog("shell", `stopped ${session.instanceId} for ${session.sessionId}`);
+    } catch (error) {
+      appendLog("shell", `stop failed for ${session.sessionId}: ${error.message}`, "warn");
+    }
+  }
+
+  state.windowModel.closeSession(sessionId);
+  renderWindowState();
+  scheduleLayoutPersist("close");
+}
+
+async function restoreSessionsFromLayout() {
+  state.isRestoringLayout = true;
+  const snapshot = state.windowModel.toLayoutDocument();
+  const intents = snapshot.sessions.map((session) => makeIntentFromSession(session));
+  const preferredActiveSessionId = snapshot.activeSessionId;
+
+  state.windowModel.clearSessions();
+  renderWindowState();
+
+  const queue = intents.length > 0 ? intents : createDefaultLayout({
+    channel: DEFAULT_CHANNEL,
+    pingAppId: DEFAULT_PING_APP_ID,
+  }).sessions;
+
+  for (const intent of queue) {
+    try {
+      await openWindowSession(intent, {
+        sessionId: intent.sessionId,
+        activate: false,
+        persist: false,
+      });
+    } catch (error) {
+      appendLog("shell", `session restore failed for ${intent.appId}: ${error.message}`, "warn");
+    }
+  }
+
+  if (preferredActiveSessionId && state.windowModel.getSession(preferredActiveSessionId)) {
+    state.windowModel.focusSession(preferredActiveSessionId);
+  } else {
+    const first = state.windowModel.listSessions()[0] ?? null;
+    if (first) {
+      state.windowModel.focusSession(first.sessionId);
+    }
+  }
+
+  state.isRestoringLayout = false;
+  renderWindowState();
+  scheduleLayoutPersist("restore");
+}
+
+async function resetLayoutToDefault() {
+  if (!state.kernelReady) {
+    return;
+  }
+
+  state.isRestoringLayout = true;
+  const existingSessions = state.windowModel.listSessions();
+  for (const session of existingSessions) {
+    if (!session.instanceId) {
+      continue;
+    }
+    try {
+      await sendRequest("kernel.stop", {
+        instanceId: session.instanceId,
+      });
+    } catch (error) {
+      appendLog("shell", `reset stop failed for ${session.instanceId}: ${error.message}`, "warn");
+    }
+  }
+
+  state.windowModel.loadLayout(
+    createDefaultLayout({
+      channel: DEFAULT_CHANNEL,
+      pingAppId: DEFAULT_PING_APP_ID,
+    }),
+  );
+  state.isRestoringLayout = false;
+
+  await restoreSessionsFromLayout();
+  await persistLayoutNow("manual-reset");
+  appendLog("shell", "layout reset to default");
+}
+
+function requireFocusedNetSession() {
+  const focused = state.windowModel.getActiveSession();
+  if (!focused) {
+    throw new Error("Focus a session first");
+  }
+  if (!focused.supportsNet) {
+    throw new Error("Focused session does not have network capabilities");
+  }
+  if (!focused.instanceId || focused.status !== "running") {
+    throw new Error("Focused net session is not running");
+  }
+  return focused;
+}
+
+function requireFocusedNetConnectionSession() {
+  const session = requireFocusedNetSession();
+  if (!session.wsConnectionId) {
+    throw new Error("Connect a WebSocket for the focused net session first");
+  }
+  return session;
+}
+
+function requirePingSession() {
+  const focused = state.windowModel.getActiveSession();
+  if (
+    focused &&
+    focused.role === "ping" &&
+    typeof focused.instanceId === "string" &&
+    focused.instanceId.length > 0 &&
+    focused.status === "running"
+  ) {
+    return focused;
+  }
+
+  const fallback = state.windowModel
+    .listSessions()
+    .find(
+      (session) =>
+        session.role === "ping" &&
+        typeof session.instanceId === "string" &&
+        session.instanceId.length > 0 &&
+        session.status === "running",
+    );
+
+  if (!fallback) {
+    throw new Error("No running ping session is available");
+  }
+  return fallback;
+}
+
+async function spawnNetWindow() {
   if (!state.kernelReady) {
     return;
   }
 
   const appId = getActiveNetAppId();
   try {
-    if (state.netInstanceId) {
-      try {
-        await sendRequest("kernel.stop", { instanceId: state.netInstanceId });
-      } catch (error) {
-        appendLog("shell", `previous net app stop failed: ${error.message}`, "warn");
-      }
-      state.netInstanceId = null;
-      state.netWsConnectionId = null;
-      updateNetUiState();
-    }
-
-    const result = await spawnApp(DEFAULT_CHANNEL, appId);
-    state.netInstanceId = result.spawn.instanceId;
-    state.netWsConnectionId = null;
-    updateNetUiState();
-
-    renderInspect("Net App Spawn Result", result);
-    appendLog("shell", `net app ready: ${state.netInstanceId}`);
+    await openWindowSession({
+      channel: DEFAULT_CHANNEL,
+      appId,
+      title: `Net ${appId}`,
+      role: "net",
+      supportsNet: true,
+      restore: true,
+    });
   } catch (error) {
     appendLog("shell", `net app spawn failed: ${error.message}`, "error");
   }
 }
 
-async function handleWorkerReady(payload) {
-  appendLog("kernel", `worker.ready (${payload.bootSessionId})`);
-  await sendRequest("worker.ack", { shell: "shell-ui" });
-  appendLog("shell", "worker acked");
-
-  state.kernelReady = true;
-  state.pingInstanceId = null;
-  state.netInstanceId = null;
-  state.netWsConnectionId = null;
-  updateNetUiState();
-
-  setStatus("ready", "Kernel ready. Installing ping demo app...");
-  artifactNode.textContent = "resolving";
-
-  let result = null;
+async function spawnPingWindow() {
+  if (!state.kernelReady) {
+    return;
+  }
   try {
-    result = await spawnApp(DEFAULT_CHANNEL, DEFAULT_PING_APP_ID);
-  } catch (error) {
-    artifactNode.textContent = "ping app failed";
-    instanceNode.textContent = "failed";
-    setStatus("ready", "Kernel ready. Ping demo app failed; network debug remains available.");
-    appendLog("shell", `ping app auto-spawn failed: ${error.message}`, "warn");
-    renderInspect("Ping App Boot Warning", {
-      error: error.message,
-      tip: "Use 'Spawn Net App' to continue Phase 4 debugging.",
+    await openWindowSession({
+      channel: DEFAULT_CHANNEL,
+      appId: DEFAULT_PING_APP_ID,
+      title: "Ping Demo",
+      role: "ping",
+      supportsNet: false,
+      restore: true,
     });
+  } catch (error) {
+    appendLog("shell", `ping app spawn failed: ${error.message}`, "error");
+  }
+}
+
+function applyRuntimeModeFromReady(payload) {
+  if (!payload || typeof payload !== "object") {
+    updateRuntimeModeNodes();
     return;
   }
 
-  state.pingInstanceId = result.spawn.instanceId;
+  const runtimeMode = payload.runtimeMode;
+  if (!runtimeMode || typeof runtimeMode !== "object") {
+    updateRuntimeModeNodes();
+    return;
+  }
 
-  const packageRef = result.install.packageRef;
-  const manifestShort = packageRef.manifestDigest.slice(0, 12);
-  const moduleShort = packageRef.moduleDigest.slice(0, 12);
-  artifactNode.textContent = `${result.install.appId} (m:${manifestShort} w:${moduleShort})`;
+  if (runtimeMode.requested === "performance" || runtimeMode.requested === "baseline") {
+    state.runtimeMode.requested = runtimeMode.requested;
+  }
+  if (runtimeMode.selected === "performance" || runtimeMode.selected === "baseline") {
+    state.runtimeMode.selected = runtimeMode.selected;
+  }
+  if (runtimeMode.transport === "shared-memory" || runtimeMode.transport === "postMessage") {
+    state.runtimeMode.transport = runtimeMode.transport;
+  }
+  if (typeof runtimeMode.reason === "string") {
+    state.runtimeMode.reason = runtimeMode.reason;
+  }
+  if (typeof runtimeMode.crossOriginIsolated === "boolean") {
+    state.runtimeMode.crossOriginIsolated = runtimeMode.crossOriginIsolated;
+  }
 
-  instanceNode.textContent = `${state.pingInstanceId} (${result.spawn.status})`;
-  setStatus("ready", `Kernel ready. Ping app: ${state.pingInstanceId}`);
-
-  updateNetUiState();
-  renderInspect("Kernel Boot", {
-    pingApp: result.spawn,
-    tip: "Spawn demo.net-debug to test Phase 4 HTTP/WS APIs.",
-  });
+  updateRuntimeModeNodes();
 }
 
-function summarizeNetEvent(payload) {
-  const eventName = payload?.event ?? "event";
-  const code = payload?.code ? ` (${payload.code})` : "";
-  const conn = payload?.connectionId ? ` [${payload.connectionId}]` : "";
-  return `${eventName}${code}${conn}`;
+async function maybeEnableSharedIpcTransport() {
+  if (state.runtimeMode.selected !== "performance") {
+    return false;
+  }
+  if (state.sharedIpc.enabled) {
+    return true;
+  }
+  if (!state.runtimeMode.crossOriginIsolated) {
+    appendLog("shell", "performance mode requested but crossOriginIsolated is false; using postMessage fallback", "warn");
+    return false;
+  }
+
+  let bootstrap;
+  let endpoint;
+  try {
+    bootstrap = createSharedIpcBootstrap();
+    endpoint = createSharedIpcEndpoint(bootstrap, "shell");
+  } catch (error) {
+    appendLog("shell", `shared IPC bootstrap unavailable: ${error.message}`, "warn");
+    return false;
+  }
+
+  try {
+    const result = await sendRequest(
+      "worker.ipc.shared.init",
+      {
+        bootstrap,
+      },
+      [],
+      8000,
+      {
+        forcePostMessage: true,
+      },
+    );
+
+    if (!result?.enabled) {
+      appendLog("shell", "shared IPC init declined by worker; using postMessage fallback", "warn");
+      return false;
+    }
+
+    state.sharedIpc.endpoint = endpoint;
+    state.sharedIpc.enabled = true;
+    state.runtimeMode.transport = "shared-memory";
+    applyRuntimeModeFromReady({
+      runtimeMode: result.runtimeMode,
+    });
+    updateRuntimeModeNodes();
+    appendLog("shell", "shared-memory IPC fast path enabled");
+    drainSharedInboundEnvelopes();
+    return true;
+  } catch (error) {
+    appendLog("shell", `shared IPC init failed: ${error.message}`, "warn");
+    return false;
+  }
+}
+
+async function handleWorkerReady(payload) {
+  appendLog("kernel", `worker.ready (${payload.bootSessionId})`);
+  applyRuntimeModeFromReady(payload);
+
+  await sendRequest("worker.ack", { shell: "shell-ui" });
+  appendLog("shell", "worker acked");
+  await maybeEnableSharedIpcTransport();
+
+  state.kernelReady = true;
+  renderWindowState();
+
+  setStatus("ready", "Kernel ready. Restoring shell layout...");
+  artifactNode.textContent = "restoring";
+
+  await loadPersistedLayout();
+  await restoreSessionsFromLayout();
+
+  const active = state.windowModel.getActiveSession();
+  if (active) {
+    setStatus("ready", `Kernel ready. Active: ${active.title}`);
+  } else {
+    setStatus("ready", "Kernel ready. No active sessions.");
+  }
+
+  renderInspect("Kernel Boot", {
+    runtimeMode: state.runtimeMode,
+    sessions: state.windowModel.toLayoutDocument().sessions,
+  });
 }
 
 function handleKernelEvent(envelope) {
@@ -386,27 +968,27 @@ function handleKernelEvent(envelope) {
     case "app.lifecycle": {
       const instanceId = envelope.payload?.instanceId;
       const status = envelope.payload?.status;
-
-      if (instanceId === state.pingInstanceId) {
-        instanceNode.textContent = `${instanceId} (${status})`;
+      if (typeof instanceId === "string" && typeof status === "string") {
+        state.windowModel.markStatusByInstance(instanceId, status);
       }
-
-      if (instanceId === state.netInstanceId && status !== "running") {
-        state.netInstanceId = null;
-        state.netWsConnectionId = null;
-        updateNetUiState();
-      }
-
+      renderWindowState();
       appendLog("kernel", `lifecycle ${instanceId} -> ${status}`);
       break;
     }
-    case "log.event":
-      appendLog(
-        envelope.payload.instanceId ?? "app",
-        envelope.payload.message ?? "log event",
-        envelope.payload.level ?? "info",
-      );
+    case "log.event": {
+      const payload = envelope.payload ?? {};
+      appendLog(payload.instanceId ?? "app", payload.message ?? "log event", payload.level ?? "info");
+      if (typeof payload.instanceId === "string") {
+        state.windowModel.recordLogByInstance(payload.instanceId, {
+          timestamp: payload.timestamp,
+          source: payload.instanceId,
+          level: payload.level,
+          message: payload.message,
+        });
+      }
+      renderWindowState();
       break;
+    }
     case "runtime.package":
       appendLog(
         "package",
@@ -418,10 +1000,24 @@ function handleKernelEvent(envelope) {
       const payload = envelope.payload ?? {};
       appendLog("net", summarizeNetEvent(payload), payload.code ? "warn" : "info");
 
-      if (payload.event === "ws.close" && payload.connectionId === state.netWsConnectionId) {
-        state.netWsConnectionId = null;
-        updateNetUiState();
+      if (typeof payload.instanceId === "string") {
+        state.windowModel.recordIpcByInstance(payload.instanceId, {
+          lastAction: payload.event,
+          lastEvent: payload.event,
+          lastError: payload.code ? `${payload.code}: ${payload.message ?? "network error"}` : null,
+          lastConnectionId: payload.connectionId ?? null,
+          lastQueueDepth: payload.queueDepth ?? null,
+        });
+
+        if (payload.event === "ws.close" && typeof payload.connectionId === "string") {
+          const session = state.windowModel.getSessionByInstance(payload.instanceId);
+          if (session && session.wsConnectionId === payload.connectionId) {
+            state.windowModel.setSessionWsConnection(session.sessionId, null);
+          }
+        }
       }
+
+      renderWindowState();
       break;
     }
     default:
@@ -431,16 +1027,29 @@ function handleKernelEvent(envelope) {
 }
 
 function initializeWorker() {
+  state.sharedIpc.enabled = false;
+  state.sharedIpc.endpoint = null;
+  state.runtimeMode.transport = "postMessage";
+  updateRuntimeModeNodes();
+
   const workerUrl = new URL("../worker/kernel.worker.js", import.meta.url);
   const currentParams = new URL(window.location.href).searchParams;
   if (currentParams.get("failBoot") === "1") {
     workerUrl.searchParams.set("failBoot", "1");
+  }
+  if (state.runtimeMode.requested === "performance") {
+    workerUrl.searchParams.set("mode", "performance");
   }
 
   state.worker = new Worker(workerUrl, { type: "module" });
   workerCountNode.textContent = "1";
 
   state.worker.onmessage = (event) => {
+    if (event.data && typeof event.data === "object" && event.data.type === "IPC_SHARED_NOTIFY") {
+      drainSharedInboundEnvelopes();
+      return;
+    }
+
     try {
       const envelope = assertEnvelope(event.data);
       if (typeof envelope.requestId === "string" && settlePendingResponse(envelope)) {
@@ -462,7 +1071,15 @@ function initializeWorker() {
 }
 
 pingButton.addEventListener("click", async () => {
-  if (!state.kernelReady || !state.pingInstanceId) {
+  if (!state.kernelReady) {
+    return;
+  }
+
+  let session;
+  try {
+    session = requirePingSession();
+  } catch (error) {
+    appendLog("shell", error.message, "warn");
     return;
   }
 
@@ -470,30 +1087,66 @@ pingButton.addEventListener("click", async () => {
   const message = `ping-${state.pingCount}`;
   try {
     const response = await sendRequest("kernel.app.ping", {
-      instanceId: state.pingInstanceId,
+      instanceId: session.instanceId,
       message,
     });
+
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ping",
+      lastEvent: "pong",
+      lastError: null,
+      lastMessage: response.reply,
+      pingCount: (session.ipc.pingCount ?? 0) + 1,
+    });
+
     appendLog("shell", `${message} -> ${response.reply}`);
     renderInspect("Ping Result", response);
+    renderWindowState();
   } catch (error) {
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ping",
+      lastError: error.message,
+    });
     appendLog("shell", `ping failed: ${error.message}`, "error");
+    renderWindowState();
   }
 });
 
 spawnNetButton.addEventListener("click", () => {
-  void spawnNetApp();
+  void spawnNetWindow();
+});
+
+openPingWindowButton.addEventListener("click", () => {
+  void spawnPingWindow();
+});
+
+openNetWindowButton.addEventListener("click", () => {
+  void spawnNetWindow();
+});
+
+resetLayoutButton.addEventListener("click", () => {
+  void resetLayoutToDefault();
 });
 
 handlesButton.addEventListener("click", async () => {
+  let session;
   try {
+    session = requireFocusedNetSession();
     const handles = await sendRequest("kernel.handles.list", {
-      instanceId: requireNetInstanceId(),
+      instanceId: session.instanceId,
     });
     renderInspect("Net Handles", handles);
     appendLog("shell", `listed ${handles.handles.length} handles for ${handles.ownerId}`);
   } catch (error) {
+    if (session && session.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "handles.list",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `handles list failed: ${error.message}`, "error");
   }
+  renderWindowState();
 });
 
 netStateButton.addEventListener("click", async () => {
@@ -510,12 +1163,13 @@ netStateButton.addEventListener("click", async () => {
 });
 
 httpSendButton.addEventListener("click", async () => {
+  let session;
   try {
-    const instanceId = requireNetInstanceId();
+    session = requireFocusedNetSession();
     const method = httpMethodInput.value;
     const timeoutMs = parseIntField(httpTimeoutInput, 3500);
     const payload = {
-      instanceId,
+      instanceId: session.instanceId,
       url: httpUrlInput.value.trim(),
       method,
       headers: {},
@@ -541,21 +1195,37 @@ httpSendButton.addEventListener("click", async () => {
     const localTimeout = Math.max(8000, timeoutMs + 2500);
     const response = await sendRequest("kernel.net.http.request", payload, [], localTimeout);
 
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "http.request",
+      lastEvent: `http.${response.status}`,
+      lastError: null,
+      lastHttpStatus: response.status,
+      lastHttpBytes: response.body?.byteLength ?? 0,
+    });
+
     renderInspect("HTTP Response", response);
     appendLog("shell", `http ${response.status} (${response.body?.byteLength ?? 0} bytes)`);
   } catch (error) {
+    if (session?.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "http.request",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `http request failed: ${error.message}`, "error");
   }
+  renderWindowState();
 });
 
 wsConnectButton.addEventListener("click", async () => {
+  let session;
   try {
-    const instanceId = requireNetInstanceId();
+    session = requireFocusedNetSession();
     const timeoutMs = parseIntField(wsTimeoutInput, 3500);
     const protocols = parseProtocols(wsProtocolsInput.value);
 
     const payload = {
-      instanceId,
+      instanceId: session.instanceId,
       url: wsUrlInput.value.trim(),
       timeoutMs,
     };
@@ -564,12 +1234,23 @@ wsConnectButton.addEventListener("click", async () => {
     }
 
     const response = await sendRequest("kernel.net.ws.connect", payload, [], Math.max(8000, timeoutMs + 2500));
-    state.netWsConnectionId = response.connectionId;
-    updateNetUiState();
+    state.windowModel.setSessionWsConnection(session.sessionId, response.connectionId);
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ws.connect",
+      lastEvent: "ws.connect.success",
+      lastError: null,
+      lastConnectionId: response.connectionId,
+    });
 
     renderInspect("WS Connect", response);
     appendLog("shell", `ws connected: ${response.connectionId}`);
   } catch (error) {
+    if (session?.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "ws.connect",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `ws connect failed: ${error.message}`, "error");
     if (error && typeof error === "object" && error.details) {
       renderInspect("WS Connect Error", {
@@ -578,37 +1259,64 @@ wsConnectButton.addEventListener("click", async () => {
       });
     }
   }
+  renderWindowState();
 });
 
 wsSendButton.addEventListener("click", async () => {
+  let session;
   try {
+    session = requireFocusedNetConnectionSession();
     const payload = {
-      instanceId: requireNetInstanceId(),
-      connectionId: requireNetWsConnectionId(),
+      instanceId: session.instanceId,
+      connectionId: session.wsConnectionId,
       data: wsMessageInput.value,
       encoding: "utf8",
     };
 
     const response = await sendRequest("kernel.net.ws.send", payload);
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ws.send",
+      lastEvent: "ws.send",
+      lastError: null,
+      lastSentBytes: response.sent.byteLength,
+    });
+
     renderInspect("WS Send", response);
     appendLog("shell", `ws send bytes=${response.sent.byteLength}`);
   } catch (error) {
+    if (session?.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "ws.send",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `ws send failed: ${error.message}`, "error");
   }
+  renderWindowState();
 });
 
 wsRecvButton.addEventListener("click", async () => {
+  let session;
   try {
+    session = requireFocusedNetConnectionSession();
     const payload = {
-      instanceId: requireNetInstanceId(),
-      connectionId: requireNetWsConnectionId(),
+      instanceId: session.instanceId,
+      connectionId: session.wsConnectionId,
     };
 
     const response = await sendRequest("kernel.net.ws.recv", payload);
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ws.recv",
+      lastEvent: response.message ? `ws.recv.${response.message.kind}` : "ws.recv.empty",
+      lastError: null,
+      lastQueueDepth: response.queueDepth,
+    });
+
     renderInspect("WS Recv", response);
 
     if (!response.message) {
       appendLog("shell", `ws recv: no message (queue=${response.queueDepth})`);
+      renderWindowState();
       return;
     }
 
@@ -618,34 +1326,55 @@ wsRecvButton.addEventListener("click", async () => {
       appendLog("shell", `ws recv binary: ${response.message.byteLength} bytes`);
     }
   } catch (error) {
+    if (session?.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "ws.recv",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `ws recv failed: ${error.message}`, "error");
   }
+  renderWindowState();
 });
 
 wsCloseButton.addEventListener("click", async () => {
+  let session;
   try {
+    session = requireFocusedNetConnectionSession();
     const payload = {
-      instanceId: requireNetInstanceId(),
-      connectionId: requireNetWsConnectionId(),
+      instanceId: session.instanceId,
+      connectionId: session.wsConnectionId,
       code: 1000,
       reason: "shell-close",
     };
 
     const response = await sendRequest("kernel.net.ws.close", payload);
-    state.netWsConnectionId = null;
-    updateNetUiState();
+    state.windowModel.setSessionWsConnection(session.sessionId, null);
+    state.windowModel.recordIpcByInstance(session.instanceId, {
+      lastAction: "ws.close",
+      lastEvent: "ws.close",
+      lastError: null,
+    });
 
     renderInspect("WS Close", response);
     appendLog("shell", "ws closed");
   } catch (error) {
+    if (session?.instanceId) {
+      state.windowModel.recordIpcByInstance(session.instanceId, {
+        lastAction: "ws.close",
+        lastError: error.message,
+      });
+    }
     appendLog("shell", `ws close failed: ${error.message}`, "error");
   }
+  renderWindowState();
 });
 
 setStatus("booting", "Booting kernel worker...");
 appendLog("shell", "starting boot");
-updateNetUiState();
-
 netAppIdInput.value = DEFAULT_NET_DEBUG_APP_ID;
+updateRuntimeModeNodes();
+renderWindowState();
+
 void registerServiceWorker();
 initializeWorker();

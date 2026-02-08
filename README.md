@@ -22,6 +22,12 @@ Serve the built shell from Docker on `http://localhost:8080`:
 ./run.sh serve
 ```
 
+Serve with COOP/COEP headers for performance-mode testing:
+
+```bash
+./run.sh serve-performance
+```
+
 ## UI debug flow (Phase 4)
 
 In the served shell:
@@ -31,3 +37,32 @@ In the served shell:
 3. Use `Send HTTP Request` for capability-gated HTTP.
 4. Use `Connect`, `Send`, `Recv`, and `Close` for WebSocket lifecycle checks (default endpoint: `wss://ws.postman-echo.com/raw`).
 5. Use `List Net Handles` and `Inspect Net State` for policy/quota introspection.
+
+## Optional features (Phase 5)
+
+### Shell window/session model
+
+- Use `Open Ping Window` / `Open Net Window` to create multiple shell-managed app sessions.
+- Focus and close sessions from the `Window Sessions` panel.
+- Layout/preferences are persisted in `/data/shell/layout.v1.json` with schema/version checks and automatic reset on corrupt state.
+
+### Signature policy
+
+- Channel pointer app artifacts now support optional signature metadata fields:
+  - `sig`
+  - `keyId`
+  - `alg`
+- Runtime trust policy is configurable via `KernelRuntime({ signaturePolicy })`.
+- Supported HMAC algorithm aliases: `HS256` and `HMAC-SHA256`.
+
+### Performance mode
+
+- Request performance mode by loading the shell with `?mode=performance`.
+- Shared-memory IPC fast path is enabled only when:
+  - mode is requested,
+  - runtime is `crossOriginIsolated`,
+  - `SharedArrayBuffer`/`Atomics` are available.
+- Baseline `postMessage` transport remains the fallback/default.
+- Header templates for isolated deployment are included:
+  - `templates/_headers.performance-mode`
+  - `templates/nginx.performance-mode.conf`
