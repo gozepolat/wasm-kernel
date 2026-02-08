@@ -798,6 +798,103 @@ test("phase1: userland compiler package can read scripts and publish compiled ap
   assert.equal(publishFromCompiler.result.packageRef.appId, "user.phase1-compiler");
 });
 
+test("phase1: userland screen package can open, draw, inspect, and close canvas surfaces", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+  const screenApp = await spawn(runtime, outbound, "user.screen");
+  assert.deepEqual(screenApp.capabilities, ["log", "ipc", "proc"]);
+
+  const opened = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.open",
+    payload: {
+      name: "phase1-screen",
+      width: 96,
+      height: 64,
+      backgroundColor: "#0f172a",
+    },
+  });
+  assert.equal(opened.ok, true);
+  const screenId = opened.result.screen.screenId;
+  assert.equal(typeof screenId, "string");
+  assert.equal(opened.result.screen.width, 96);
+  assert.equal(opened.result.screen.height, 64);
+
+  const drawn = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.draw",
+    payload: {
+      screenId,
+      operations: [
+        {
+          kind: "rect",
+          x: 4,
+          y: 6,
+          width: 24,
+          height: 12,
+          color: "#2563eb",
+        },
+        {
+          kind: "text",
+          x: 8,
+          y: 10,
+          text: "ok",
+          color: "#e2e8f0",
+        },
+      ],
+    },
+  });
+  assert.equal(drawn.ok, true);
+  assert.equal(drawn.result.appliedOperationCount, 2);
+
+  const listed = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.list",
+    payload: {
+      includeOperations: true,
+    },
+  });
+  assert.equal(listed.ok, true);
+  const listedScreen = listed.result.screens.find((screen) => screen.screenId === screenId);
+  assert.ok(listedScreen, "screen was not listed");
+  assert.equal(listedScreen.width, 96);
+  assert.equal(listedScreen.height, 64);
+  assert.ok(Array.isArray(listedScreen.operations));
+  assert.ok(listedScreen.operations.some((operation) => operation.kind === "rect"));
+  assert.equal(listed.result.activeScreenId, screenId);
+
+  const focused = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.focus",
+    payload: {
+      screenId,
+    },
+  });
+  assert.equal(focused.ok, true);
+  assert.equal(focused.result.activeScreenId, screenId);
+
+  const closed = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.close",
+    payload: {
+      screenId,
+    },
+  });
+  assert.equal(closed.ok, true);
+  assert.equal(closed.result.closed, true);
+  assert.equal(closed.result.screenId, screenId);
+
+  const appWithoutProc = await spawn(runtime, outbound, "demo.ping-logger");
+  const deniedOpen = await invoke(runtime, outbound, {
+    from: appWithoutProc.instanceId,
+    method: "kernel.screen.open",
+    payload: {},
+  });
+  assert.equal(deniedOpen.ok, false);
+  assert.equal(deniedOpen.error.code, "E_CAPABILITY");
+});
+
 test("phase1: spawn executes wasm entrypoint and captures stdout/stderr", async () => {
   const { runtime, outbound } = createRuntime();
 

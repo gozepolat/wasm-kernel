@@ -34,6 +34,17 @@ const APP_STDIO_CAPTURE_MAX_CHARS = 8 * 1024;
 const DEFAULT_STDIO_PIPE_QUEUE_DEPTH = 64;
 const DEFAULT_STDIO_PIPE_CHUNK_BYTES = 1024;
 const DEFAULT_STDIO_PIPE_READ_LIMIT = 32;
+const DEFAULT_SCREEN_WIDTH = 640;
+const DEFAULT_SCREEN_HEIGHT = 360;
+const MAX_SCREEN_DIMENSION = 4096;
+const DEFAULT_SCREEN_MAX_OPERATIONS = 1024;
+const DEFAULT_SCREEN_BACKGROUND = "#030712";
+const DEFAULT_SCREEN_DRAW_COLOR = "#dbeafe";
+const DEFAULT_SCREEN_LINE_WIDTH = 1;
+const MAX_SCREEN_TEXT_LENGTH = 512;
+const MAX_SCREEN_COLOR_LENGTH = 64;
+const MAX_SCREEN_FONT_LENGTH = 80;
+const MAX_SCREEN_NAME_LENGTH = 80;
 const CHANNEL_POINTER_SCHEMA = "web-kernel.channel.v1";
 const DEFAULT_CHANNEL = "stable";
 const DEFAULT_LOCAL_CHANNEL = "user";
@@ -920,6 +931,57 @@ function ensureStdioMode(rawValue, stream, fieldName, code = "E_STDIO") {
   return mode;
 }
 
+function ensureOptionalPayloadObject(payload, methodName) {
+  if (payload === undefined || payload === null) {
+    return {};
+  }
+  return ensurePayloadObject(payload, methodName);
+}
+
+function ensureBoundedInteger(value, fieldName, { min = -8192, max = 8192, code = "E_SCREEN_REQUEST" } = {}) {
+  if (!Number.isInteger(value)) {
+    throw new KernelError(code, `${fieldName} must be an integer`);
+  }
+  if (value < min || value > max) {
+    throw new KernelError(code, `${fieldName} must be in range [${min}, ${max}]`);
+  }
+  return value;
+}
+
+function ensureScreenColor(rawValue, fieldName, fallbackValue = DEFAULT_SCREEN_DRAW_COLOR) {
+  if (rawValue === undefined || rawValue === null) {
+    return fallbackValue;
+  }
+  const value = ensureNonEmptyString(rawValue, fieldName, "E_SCREEN_REQUEST").trim();
+  if (value.length === 0 || value.length > MAX_SCREEN_COLOR_LENGTH) {
+    throw new KernelError(
+      "E_SCREEN_REQUEST",
+      `${fieldName} must be between 1 and ${MAX_SCREEN_COLOR_LENGTH} characters`,
+    );
+  }
+  if (/[\r\n\t]/u.test(value)) {
+    throw new KernelError("E_SCREEN_REQUEST", `${fieldName} must not include control whitespace`);
+  }
+  return value;
+}
+
+function ensureScreenFont(rawValue, fieldName) {
+  if (rawValue === undefined || rawValue === null) {
+    return null;
+  }
+  const value = ensureNonEmptyString(rawValue, fieldName, "E_SCREEN_REQUEST").trim();
+  if (value.length === 0 || value.length > MAX_SCREEN_FONT_LENGTH) {
+    throw new KernelError(
+      "E_SCREEN_REQUEST",
+      `${fieldName} must be between 1 and ${MAX_SCREEN_FONT_LENGTH} characters`,
+    );
+  }
+  if (/[\r\n\t]/u.test(value)) {
+    throw new KernelError("E_SCREEN_REQUEST", `${fieldName} must not include control whitespace`);
+  }
+  return value;
+}
+
 function normalizeKernelError(error) {
   const normalized = normalizeError(error);
   return {
@@ -1053,6 +1115,14 @@ export class KernelRuntime {
     this.wsConnectionsByInstance = new Map();
     this.stdioPipeCounter = 1;
     this.stdioPipes = new Map();
+    this.screenCounter = 1;
+    this.maxScreenOperations = ensurePositiveInteger(
+      DEFAULT_SCREEN_MAX_OPERATIONS,
+      "DEFAULT_SCREEN_MAX_OPERATIONS",
+      "E_SCREEN_REQUEST",
+    );
+    this.screens = new Map();
+    this.activeScreenId = null;
     this.netCounters = {
       httpStarted: 0,
       httpSucceeded: 0,
@@ -1823,6 +1893,25 @@ export class KernelRuntime {
       case "kernel.net.state":
         this.assertPrincipalRight(from, "proc", "inspect", method);
         return this.handleNetState();
+      case "kernel.screen.open":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenOpen(payload, from);
+      case "kernel.screen.list":
+      case "kernel.screen.state":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenList(payload);
+      case "kernel.screen.focus":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenFocus(payload, from);
+      case "kernel.screen.read":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenRead(payload);
+      case "kernel.screen.draw":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenDraw(payload, from);
+      case "kernel.screen.close":
+        this.assertPrincipalRight(from, "proc", "inspect", method);
+        return this.handleScreenClose(payload, from);
       case "kernel.instances.list":
         this.assertPrincipalRight(from, "proc", "list", method);
         return this.handleListInstances();
@@ -4139,6 +4228,394 @@ export class KernelRuntime {
     };
   }
 
+  describeScreen(screen, { includeOperations = false } = {}) {
+    const base = {
+      screenId: screen.screenId,
+      ownerId: screen.ownerId,
+      name: screen.name,
+      width: screen.width,
+      height: screen.height,
+      backgroundColor: screen.backgroundColor,
+      operationCount: screen.operations.length,
+      droppedOperations: screen.droppedOperations,
+      createdAt: screen.createdAt,
+      updatedAt: screen.updatedAt,
+      active: this.activeScreenId === screen.screenId,
+    };
+    if (!includeOperations) {
+      return base;
+    }
+    return {
+      ...base,
+      operations: screen.operations.map((operation) => ({ ...operation })),
+    };
+  }
+
+  ensureKnownScreen(screenId, methodName) {
+    const screen = this.screens.get(screenId);
+    if (!screen) {
+      throw new KernelError("E_SCREEN_STATE", `${methodName} unknown screen id: ${screenId}`, {
+        screenId,
+      });
+    }
+    return screen;
+  }
+
+  assertScreenWriteAccess(screen, callerId, methodName) {
+    if (callerId === screen.ownerId) {
+      return;
+    }
+    this.assertPrincipalRight(callerId, "proc", "proxy", methodName);
+  }
+
+  normalizeScreenOpenRequest(payload, methodName = "kernel.screen.open") {
+    const request = ensureOptionalPayloadObject(payload, methodName);
+    const nameRaw = request.name === undefined || request.name === null ? "screen" : request.name;
+    const name = ensureNonEmptyString(nameRaw, `${methodName} name`, "E_SCREEN_REQUEST").trim();
+    if (name.length === 0) {
+      throw new KernelError("E_SCREEN_REQUEST", `${methodName} name must not be empty`);
+    }
+    if (name.length > MAX_SCREEN_NAME_LENGTH) {
+      throw new KernelError(
+        "E_SCREEN_REQUEST",
+        `${methodName} name must be <= ${MAX_SCREEN_NAME_LENGTH} characters`,
+      );
+    }
+    const width = ensurePositiveInteger(
+      request.width ?? DEFAULT_SCREEN_WIDTH,
+      `${methodName} width`,
+      "E_SCREEN_REQUEST",
+    );
+    const height = ensurePositiveInteger(
+      request.height ?? DEFAULT_SCREEN_HEIGHT,
+      `${methodName} height`,
+      "E_SCREEN_REQUEST",
+    );
+    if (width > MAX_SCREEN_DIMENSION || height > MAX_SCREEN_DIMENSION) {
+      throw new KernelError(
+        "E_SCREEN_REQUEST",
+        `${methodName} width/height must be <= ${MAX_SCREEN_DIMENSION}`,
+      );
+    }
+    const backgroundColor = ensureScreenColor(
+      request.backgroundColor,
+      `${methodName} backgroundColor`,
+      DEFAULT_SCREEN_BACKGROUND,
+    );
+    return {
+      name,
+      width,
+      height,
+      backgroundColor,
+    };
+  }
+
+  normalizeScreenOperation(rawOperation, index, methodName = "kernel.screen.draw") {
+    if (!isPlainObject(rawOperation)) {
+      throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations[${index}] must be an object`);
+    }
+    const kind = ensureNonEmptyString(rawOperation.kind, `${methodName} operations[${index}].kind`, "E_SCREEN_REQUEST")
+      .trim()
+      .toLowerCase();
+    if (kind === "clear") {
+      return {
+        kind,
+        color: ensureScreenColor(rawOperation.color, `${methodName} operations[${index}].color`),
+      };
+    }
+    if (kind === "pixel") {
+      return {
+        kind,
+        x: ensureBoundedInteger(rawOperation.x, `${methodName} operations[${index}].x`),
+        y: ensureBoundedInteger(rawOperation.y, `${methodName} operations[${index}].y`),
+        color: ensureScreenColor(rawOperation.color, `${methodName} operations[${index}].color`),
+      };
+    }
+    if (kind === "line") {
+      const lineWidth = ensurePositiveInteger(
+        rawOperation.lineWidth ?? DEFAULT_SCREEN_LINE_WIDTH,
+        `${methodName} operations[${index}].lineWidth`,
+        "E_SCREEN_REQUEST",
+      );
+      if (lineWidth > 64) {
+        throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations[${index}].lineWidth must be <= 64`);
+      }
+      return {
+        kind,
+        x1: ensureBoundedInteger(rawOperation.x1, `${methodName} operations[${index}].x1`),
+        y1: ensureBoundedInteger(rawOperation.y1, `${methodName} operations[${index}].y1`),
+        x2: ensureBoundedInteger(rawOperation.x2, `${methodName} operations[${index}].x2`),
+        y2: ensureBoundedInteger(rawOperation.y2, `${methodName} operations[${index}].y2`),
+        lineWidth,
+        color: ensureScreenColor(rawOperation.color, `${methodName} operations[${index}].color`),
+      };
+    }
+    if (kind === "rect") {
+      const width = ensurePositiveInteger(rawOperation.width, `${methodName} operations[${index}].width`, "E_SCREEN_REQUEST");
+      const height = ensurePositiveInteger(
+        rawOperation.height,
+        `${methodName} operations[${index}].height`,
+        "E_SCREEN_REQUEST",
+      );
+      if (width > MAX_SCREEN_DIMENSION || height > MAX_SCREEN_DIMENSION) {
+        throw new KernelError(
+          "E_SCREEN_REQUEST",
+          `${methodName} operations[${index}] width/height must be <= ${MAX_SCREEN_DIMENSION}`,
+        );
+      }
+      return {
+        kind,
+        x: ensureBoundedInteger(rawOperation.x, `${methodName} operations[${index}].x`),
+        y: ensureBoundedInteger(rawOperation.y, `${methodName} operations[${index}].y`),
+        width,
+        height,
+        color: ensureScreenColor(rawOperation.color, `${methodName} operations[${index}].color`),
+      };
+    }
+    if (kind === "text") {
+      const text = ensureNonEmptyString(rawOperation.text, `${methodName} operations[${index}].text`, "E_SCREEN_REQUEST");
+      if (text.length > MAX_SCREEN_TEXT_LENGTH) {
+        throw new KernelError(
+          "E_SCREEN_REQUEST",
+          `${methodName} operations[${index}].text must be <= ${MAX_SCREEN_TEXT_LENGTH} characters`,
+        );
+      }
+      return {
+        kind,
+        x: ensureBoundedInteger(rawOperation.x, `${methodName} operations[${index}].x`),
+        y: ensureBoundedInteger(rawOperation.y, `${methodName} operations[${index}].y`),
+        text,
+        color: ensureScreenColor(rawOperation.color, `${methodName} operations[${index}].color`),
+        font: ensureScreenFont(rawOperation.font, `${methodName} operations[${index}].font`),
+      };
+    }
+
+    throw new KernelError(
+      "E_SCREEN_REQUEST",
+      `${methodName} operations[${index}].kind '${kind}' is unsupported`,
+    );
+  }
+
+  normalizeScreenDrawRequest(payload, methodName = "kernel.screen.draw") {
+    const request = ensurePayloadObject(payload, methodName);
+    const screenId = ensureNonEmptyString(request.screenId, `${methodName} screenId`, "E_SCREEN_REQUEST");
+    if (!Array.isArray(request.operations) || request.operations.length === 0) {
+      throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations must be a non-empty array`);
+    }
+    if (request.operations.length > 64) {
+      throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations cannot exceed 64 entries`);
+    }
+    return {
+      screenId,
+      operations: request.operations.map((operation, index) =>
+        this.normalizeScreenOperation(operation, index, methodName),
+      ),
+    };
+  }
+
+  appendScreenOperations(screen, operations) {
+    let dropped = 0;
+    for (const operation of operations) {
+      screen.operations.push(operation);
+    }
+    while (screen.operations.length > this.maxScreenOperations) {
+      screen.operations.shift();
+      dropped += 1;
+    }
+    if (dropped > 0) {
+      screen.droppedOperations += dropped;
+    }
+    return dropped;
+  }
+
+  pickActiveScreenIdFallback() {
+    const next = Array.from(this.screens.keys()).sort()[0] ?? null;
+    this.activeScreenId = next;
+  }
+
+  emitScreenEvent(event, payload = {}) {
+    this.emitEvent("runtime.screen", {
+      event,
+      ...payload,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  handleScreenOpen(payload, callerId) {
+    const methodName = "kernel.screen.open";
+    const request = this.normalizeScreenOpenRequest(payload, methodName);
+    const now = new Date().toISOString();
+    const screenId = `screen-${this.screenCounter}`;
+    this.screenCounter += 1;
+    const clearOperation = {
+      kind: "clear",
+      color: request.backgroundColor,
+    };
+    const screen = {
+      screenId,
+      ownerId: callerId,
+      name: request.name,
+      width: request.width,
+      height: request.height,
+      backgroundColor: request.backgroundColor,
+      operations: [clearOperation],
+      droppedOperations: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.screens.set(screenId, screen);
+    this.activeScreenId = screenId;
+    this.emitScreenEvent("screen.open", {
+      screen: this.describeScreen(screen),
+      initialOperations: [clearOperation],
+      activeScreenId: this.activeScreenId,
+    });
+    return {
+      screen: this.describeScreen(screen, {
+        includeOperations: true,
+      }),
+      activeScreenId: this.activeScreenId,
+    };
+  }
+
+  handleScreenList(payload) {
+    const request = ensureOptionalPayloadObject(payload, "kernel.screen.list");
+    const includeOperations = request.includeOperations === true;
+    const screens = Array.from(this.screens.values())
+      .sort((left, right) => left.screenId.localeCompare(right.screenId))
+      .map((screen) =>
+        this.describeScreen(screen, {
+          includeOperations,
+        }),
+      );
+    return {
+      activeScreenId: this.activeScreenId,
+      screenCount: screens.length,
+      screens,
+    };
+  }
+
+  handleScreenFocus(payload, callerId) {
+    const methodName = "kernel.screen.focus";
+    const request = ensurePayloadObject(payload, methodName);
+    const screenId = ensureNonEmptyString(request.screenId, `${methodName} screenId`, "E_SCREEN_REQUEST");
+    const screen = this.ensureKnownScreen(screenId, methodName);
+    this.assertScreenWriteAccess(screen, callerId, methodName);
+    screen.updatedAt = new Date().toISOString();
+    this.activeScreenId = screenId;
+    this.emitScreenEvent("screen.focus", {
+      screenId,
+      ownerId: screen.ownerId,
+      activeScreenId: this.activeScreenId,
+    });
+    return {
+      screen: this.describeScreen(screen),
+      activeScreenId: this.activeScreenId,
+    };
+  }
+
+  handleScreenRead(payload) {
+    const methodName = "kernel.screen.read";
+    const request = ensurePayloadObject(payload, methodName);
+    const screenId = ensureNonEmptyString(request.screenId, `${methodName} screenId`, "E_SCREEN_REQUEST");
+    const includeOperations = request.includeOperations !== false;
+    const screen = this.ensureKnownScreen(screenId, methodName);
+    return {
+      activeScreenId: this.activeScreenId,
+      screen: this.describeScreen(screen, {
+        includeOperations,
+      }),
+    };
+  }
+
+  handleScreenDraw(payload, callerId) {
+    const methodName = "kernel.screen.draw";
+    const request = this.normalizeScreenDrawRequest(payload, methodName);
+    const screen = this.ensureKnownScreen(request.screenId, methodName);
+    this.assertScreenWriteAccess(screen, callerId, methodName);
+    const dropped = this.appendScreenOperations(screen, request.operations);
+    screen.updatedAt = new Date().toISOString();
+    this.emitScreenEvent("screen.draw", {
+      screenId: screen.screenId,
+      ownerId: screen.ownerId,
+      operations: request.operations.map((operation) => ({ ...operation })),
+      operationCount: screen.operations.length,
+      droppedOperations: screen.droppedOperations,
+      activeScreenId: this.activeScreenId,
+    });
+    return {
+      screen: this.describeScreen(screen),
+      appliedOperationCount: request.operations.length,
+      droppedOperationCount: dropped,
+      activeScreenId: this.activeScreenId,
+    };
+  }
+
+  handleScreenClose(payload, callerId) {
+    const methodName = "kernel.screen.close";
+    const request = ensurePayloadObject(payload, methodName);
+    const screenId = ensureNonEmptyString(request.screenId, `${methodName} screenId`, "E_SCREEN_REQUEST");
+    const screen = this.ensureKnownScreen(screenId, methodName);
+    this.assertScreenWriteAccess(screen, callerId, methodName);
+    this.screens.delete(screenId);
+    if (this.activeScreenId === screenId) {
+      this.pickActiveScreenIdFallback();
+    }
+    this.emitScreenEvent("screen.close", {
+      screenId,
+      ownerId: screen.ownerId,
+      reason: "api",
+      activeScreenId: this.activeScreenId,
+      remainingScreenCount: this.screens.size,
+    });
+    return {
+      screenId,
+      ownerId: screen.ownerId,
+      closed: true,
+      activeScreenId: this.activeScreenId,
+      remainingScreenCount: this.screens.size,
+    };
+  }
+
+  closeOwnedScreens(ownerId, reason = "kernel.stop") {
+    const closedScreenIds = [];
+    for (const [screenId, screen] of this.screens.entries()) {
+      if (screen.ownerId !== ownerId) {
+        continue;
+      }
+      this.screens.delete(screenId);
+      closedScreenIds.push(screenId);
+    }
+
+    if (closedScreenIds.length === 0) {
+      return {
+        closedScreenCount: 0,
+        closedScreenIds,
+        activeScreenId: this.activeScreenId,
+      };
+    }
+
+    if (this.activeScreenId && !this.screens.has(this.activeScreenId)) {
+      this.pickActiveScreenIdFallback();
+    }
+
+    for (const screenId of closedScreenIds) {
+      this.emitScreenEvent("screen.close", {
+        screenId,
+        ownerId,
+        reason,
+        activeScreenId: this.activeScreenId,
+        remainingScreenCount: this.screens.size,
+      });
+    }
+
+    return {
+      closedScreenCount: closedScreenIds.length,
+      closedScreenIds,
+      activeScreenId: this.activeScreenId,
+    };
+  }
+
   handleStop(payload) {
     if (!isPlainObject(payload)) {
       throw new KernelError("E_STOP", "kernel.stop payload must be an object");
@@ -4162,6 +4639,7 @@ export class KernelRuntime {
     const closedSocketCount = this.closeInstanceSockets(instanceId, "kernel.stop");
     const closedStdioPipeCount = this.closeInstanceStdioPipes(instanceId, "kernel.stop");
     const closedOwnedStdioPipeCount = this.closeOwnedStdioPipes(instanceId, "kernel.stop owner");
+    const screenCleanup = this.closeOwnedScreens(instanceId, "kernel.stop owner");
 
     const revokedHandles = this.handleTable.revokeOwner(instanceId);
     this.emitLifecycle(instanceId, instance.status);
@@ -4173,6 +4651,8 @@ export class KernelRuntime {
       closedSocketCount,
       closedStdioPipeCount,
       closedOwnedStdioPipeCount,
+      closedScreenCount: screenCleanup.closedScreenCount,
+      closedScreenIds: screenCleanup.closedScreenIds,
     };
   }
 
@@ -4208,12 +4688,15 @@ export class KernelRuntime {
         maxWsMessageBytes: this.maxWsMessageBytes,
         maxStdioPipeQueueDepth: this.maxStdioPipeQueueDepth,
         maxStdioPipeChunkBytes: this.maxStdioPipeChunkBytes,
+        maxScreenOperations: this.maxScreenOperations,
       },
       usage: {
         runningInstanceCount: instances.filter((instance) => instance.status === "running").length,
         usedMemoryPages: this.getUsedMemoryPages(),
         activeHttpRequests: this.activeHttpRequests,
         activeSockets: this.wsConnections.size,
+        activeScreens: this.screens.size,
+        activeScreenId: this.activeScreenId,
       },
       runtimeMode: this.getRuntimeModeState(),
       signaturePolicy: this.describeSignaturePolicy(),

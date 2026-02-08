@@ -55,6 +55,13 @@ const terminalEditorPreviewNode = document.getElementById("terminal-editor-previ
 const terminalEditorSaveButton = document.getElementById("terminal-editor-save-btn");
 const terminalEditorSaveCloseButton = document.getElementById("terminal-editor-save-close-btn");
 const terminalEditorCloseButton = document.getElementById("terminal-editor-close-btn");
+const screenAppNode = document.getElementById("screen-app-id");
+const screenStatusNode = document.getElementById("screen-status");
+const screenInstanceNode = document.getElementById("screen-instance");
+const screenActiveNode = document.getElementById("screen-active");
+const screenDimensionsNode = document.getElementById("screen-dimensions");
+const screenCanvasNode = document.getElementById("screen-canvas");
+const screenLogNode = document.getElementById("screen-log");
 
 const netAppIdInput = document.getElementById("net-app-id");
 const httpUrlInput = document.getElementById("http-url");
@@ -108,6 +115,7 @@ const DEFAULT_NET_DEBUG_APP_ID = "demo.net-debug";
 const DEFAULT_TERMINAL_APP_ID = "user.terminal";
 const DEFAULT_EDITOR_APP_ID = "user.editor";
 const DEFAULT_COMPILER_APP_ID = "user.compiler";
+const DEFAULT_SCREEN_APP_ID = "user.screen";
 const TERMINAL_INITIAL_CWD = "/home/user_id";
 const TERMINAL_HOME_PATH = "/home/user_id";
 const TERMINAL_HOME_KERNEL_PATH = "/data/home/user_id";
@@ -184,6 +192,9 @@ const TERMINAL_EDITOR_SAVE_AND_CLOSE_SHORTCUTS = Object.freeze(["q", "Q"]);
 const TERMINAL_EDITOR_DISCARD_SHORTCUTS = Object.freeze(["x", "X"]);
 const TERMINAL_STDIO_POLL_INTERVAL_MS = 120;
 const TERMINAL_STDIO_READ_LIMIT = 32;
+const SCREEN_DEFAULT_WIDTH = 640;
+const SCREEN_DEFAULT_HEIGHT = 360;
+const SCREEN_LOG_LIMIT = 24;
 const TERMINAL_EDITOR_JS_KEYWORD_PATTERN =
   /\b(?:async|await|break|case|catch|class|const|continue|default|else|export|extends|false|finally|for|function|if|import|let|new|null|return|static|super|switch|this|throw|true|try|typeof|var|while)\b/g;
 const TERMINAL_EDITOR_JSON_LITERAL_PATTERN = /\b(?:true|false|null)\b/g;
@@ -200,6 +211,18 @@ const TERMINAL_HELP_LINES = Object.freeze([
   "stdin <instanceId> <text>",
   "stdio.detach <instanceId>",
   "stdio.list",
+  "screen.start [channel]",
+  "screen.status",
+  "screen.open [name] [width] [height]",
+  "screen.list",
+  "screen.use <screenId>",
+  "screen.clear <screenId> [color]",
+  "screen.rect <screenId> <x> <y> <width> <height> [color]",
+  "screen.pixel <screenId> <x> <y> [color]",
+  "screen.line <screenId> <x1> <y1> <x2> <y2> [color] [lineWidth]",
+  "screen.text <screenId> <x> <y> <text>",
+  "screen.close <screenId>",
+  "screen.demo [screenId]",
   "app.create <appId> [channel]",
   "app.publish <appId> [channel]",
   "app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]",
@@ -268,6 +291,7 @@ const state = {
     history: [],
     historyIndex: 0,
   },
+  screen: createInitialScreenState(),
   windowModel: new WindowSessionModel({
     layout: createDefaultLayout({
       channel: DEFAULT_CHANNEL,
@@ -762,6 +786,19 @@ function createInitialTerminalEditorState() {
   };
 }
 
+function createInitialScreenState() {
+  return {
+    appId: DEFAULT_SCREEN_APP_ID,
+    channel: DEFAULT_CHANNEL,
+    instanceId: null,
+    status: "idle",
+    activeScreenId: null,
+    screens: new Map(),
+    events: [],
+    busy: false,
+  };
+}
+
 function escapeHtmlForEditor(text) {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -1213,7 +1250,247 @@ function resetTerminalGuardrails() {
   state.terminal.cwd = TERMINAL_INITIAL_CWD;
   state.terminal.permissions = createInitialTerminalPermissions();
   state.terminal.ownedInstances = new Set();
+  if (typeof state.screen.instanceId === "string" && state.screen.instanceId.length > 0) {
+    state.terminal.ownedInstances.add(state.screen.instanceId);
+  }
   resetTerminalEditorState();
+}
+
+function appendScreenEventLog(line) {
+  const text = typeof line === "string" ? line : String(line ?? "");
+  const timestamp = new Date().toISOString();
+  state.screen.events.push(`[${timestamp}] ${text}`);
+  if (state.screen.events.length > SCREEN_LOG_LIMIT) {
+    state.screen.events.splice(0, state.screen.events.length - SCREEN_LOG_LIMIT);
+  }
+  if (screenLogNode) {
+    screenLogNode.textContent = state.screen.events.join("\n");
+    screenLogNode.scrollTop = screenLogNode.scrollHeight;
+  }
+}
+
+function normalizeScreenOperationRecord(rawOperation) {
+  if (!rawOperation || typeof rawOperation !== "object") {
+    return null;
+  }
+  const kind = typeof rawOperation.kind === "string" ? rawOperation.kind : "";
+  if (!kind) {
+    return null;
+  }
+  const normalized = {
+    kind,
+  };
+  for (const [key, value] of Object.entries(rawOperation)) {
+    if (key === "kind") {
+      continue;
+    }
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
+function normalizeScreenRecord(rawScreen) {
+  if (!rawScreen || typeof rawScreen !== "object") {
+    return null;
+  }
+  const screenId = typeof rawScreen.screenId === "string" ? rawScreen.screenId : null;
+  if (!screenId) {
+    return null;
+  }
+  const operationsRaw = Array.isArray(rawScreen.operations) ? rawScreen.operations : [];
+  const operations = operationsRaw
+    .map((operation) => normalizeScreenOperationRecord(operation))
+    .filter((operation) => operation !== null);
+  return {
+    screenId,
+    ownerId: typeof rawScreen.ownerId === "string" ? rawScreen.ownerId : "unknown",
+    name: typeof rawScreen.name === "string" ? rawScreen.name : screenId,
+    width: Number.isInteger(rawScreen.width) && rawScreen.width > 0 ? rawScreen.width : SCREEN_DEFAULT_WIDTH,
+    height: Number.isInteger(rawScreen.height) && rawScreen.height > 0 ? rawScreen.height : SCREEN_DEFAULT_HEIGHT,
+    backgroundColor: typeof rawScreen.backgroundColor === "string" ? rawScreen.backgroundColor : "#030712",
+    operationCount: Number.isInteger(rawScreen.operationCount) ? rawScreen.operationCount : operations.length,
+    droppedOperations: Number.isInteger(rawScreen.droppedOperations) ? rawScreen.droppedOperations : 0,
+    createdAt: typeof rawScreen.createdAt === "string" ? rawScreen.createdAt : null,
+    updatedAt: typeof rawScreen.updatedAt === "string" ? rawScreen.updatedAt : null,
+    operations,
+  };
+}
+
+function drawScreenOperation(context, operation) {
+  if (!operation || typeof operation !== "object") {
+    return;
+  }
+  const color = typeof operation.color === "string" && operation.color.length > 0 ? operation.color : "#dbeafe";
+  switch (operation.kind) {
+    case "clear":
+      context.fillStyle = color;
+      context.fillRect(0, 0, context.canvas.width, context.canvas.height);
+      return;
+    case "pixel":
+      if (Number.isInteger(operation.x) && Number.isInteger(operation.y)) {
+        context.fillStyle = color;
+        context.fillRect(operation.x, operation.y, 1, 1);
+      }
+      return;
+    case "rect":
+      if (
+        Number.isInteger(operation.x) &&
+        Number.isInteger(operation.y) &&
+        Number.isInteger(operation.width) &&
+        Number.isInteger(operation.height)
+      ) {
+        context.fillStyle = color;
+        context.fillRect(operation.x, operation.y, operation.width, operation.height);
+      }
+      return;
+    case "line":
+      if (
+        Number.isInteger(operation.x1) &&
+        Number.isInteger(operation.y1) &&
+        Number.isInteger(operation.x2) &&
+        Number.isInteger(operation.y2)
+      ) {
+        context.strokeStyle = color;
+        context.lineWidth = Number.isFinite(operation.lineWidth) && operation.lineWidth > 0 ? operation.lineWidth : 1;
+        context.beginPath();
+        context.moveTo(operation.x1, operation.y1);
+        context.lineTo(operation.x2, operation.y2);
+        context.stroke();
+      }
+      return;
+    case "text":
+      if (Number.isInteger(operation.x) && Number.isInteger(operation.y) && typeof operation.text === "string") {
+        context.fillStyle = color;
+        context.font =
+          typeof operation.font === "string" && operation.font.length > 0
+            ? operation.font
+            : "16px 'IBM Plex Mono', monospace";
+        context.textBaseline = "top";
+        context.fillText(operation.text, operation.x, operation.y);
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+function renderScreenCanvas() {
+  if (!screenCanvasNode) {
+    return;
+  }
+  const context = screenCanvasNode.getContext("2d");
+  if (!context) {
+    return;
+  }
+  const activeScreen =
+    typeof state.screen.activeScreenId === "string" ? state.screen.screens.get(state.screen.activeScreenId) : null;
+  const width = activeScreen?.width ?? SCREEN_DEFAULT_WIDTH;
+  const height = activeScreen?.height ?? SCREEN_DEFAULT_HEIGHT;
+  if (screenCanvasNode.width !== width) {
+    screenCanvasNode.width = width;
+  }
+  if (screenCanvasNode.height !== height) {
+    screenCanvasNode.height = height;
+  }
+
+  context.fillStyle = activeScreen?.backgroundColor ?? "#030712";
+  context.fillRect(0, 0, screenCanvasNode.width, screenCanvasNode.height);
+  if (!activeScreen) {
+    context.fillStyle = "#9ca3af";
+    context.font = "14px 'IBM Plex Mono', monospace";
+    context.fillText("no active screen", 12, 12);
+    return;
+  }
+  for (const operation of activeScreen.operations) {
+    drawScreenOperation(context, operation);
+  }
+}
+
+function renderScreenState() {
+  const activeScreen =
+    typeof state.screen.activeScreenId === "string" ? state.screen.screens.get(state.screen.activeScreenId) : null;
+  if (screenAppNode) {
+    screenAppNode.textContent = state.screen.appId;
+  }
+  if (screenStatusNode) {
+    screenStatusNode.textContent = state.screen.status;
+  }
+  if (screenInstanceNode) {
+    screenInstanceNode.textContent =
+      typeof state.screen.instanceId === "string" && state.screen.instanceId.length > 0 ? state.screen.instanceId : "none";
+  }
+  if (screenActiveNode) {
+    screenActiveNode.textContent = activeScreen ? activeScreen.screenId : "none";
+  }
+  if (screenDimensionsNode) {
+    screenDimensionsNode.textContent = activeScreen ? `${activeScreen.width}x${activeScreen.height}` : "640x360";
+  }
+  renderScreenCanvas();
+}
+
+function applyScreenListSnapshot(snapshot, { replace = true } = {}) {
+  const listed = Array.isArray(snapshot?.screens) ? snapshot.screens : [];
+  if (replace) {
+    state.screen.screens = new Map();
+  }
+  for (const rawScreen of listed) {
+    const normalized = normalizeScreenRecord(rawScreen);
+    if (!normalized) {
+      continue;
+    }
+    state.screen.screens.set(normalized.screenId, normalized);
+  }
+
+  const requestedActive = typeof snapshot?.activeScreenId === "string" ? snapshot.activeScreenId : null;
+  if (requestedActive && state.screen.screens.has(requestedActive)) {
+    state.screen.activeScreenId = requestedActive;
+  } else if (!state.screen.screens.has(state.screen.activeScreenId)) {
+    state.screen.activeScreenId = state.screen.screens.keys().next().value ?? null;
+  }
+  renderScreenState();
+}
+
+async function refreshScreenStateFromKernel({ quiet = false } = {}) {
+  if (!state.kernelReady) {
+    return null;
+  }
+  try {
+    const listed = await sendRequest("kernel.screen.list", {
+      includeOperations: true,
+    });
+    applyScreenListSnapshot(listed, {
+      replace: true,
+    });
+    if (!quiet) {
+      appendScreenEventLog(`screen sync: ${listed.screenCount ?? state.screen.screens.size} screen(s)`);
+    }
+    return listed;
+  } catch (error) {
+    if (!quiet) {
+      appendScreenEventLog(`screen sync failed: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+function describeScreenState() {
+  return {
+    appId: state.screen.appId,
+    channel: state.screen.channel,
+    instanceId: state.screen.instanceId,
+    status: state.screen.status,
+    activeScreenId: state.screen.activeScreenId,
+    screenCount: state.screen.screens.size,
+    screens: Array.from(state.screen.screens.values()).map((screen) => ({
+      screenId: screen.screenId,
+      name: screen.name,
+      width: screen.width,
+      height: screen.height,
+      ownerId: screen.ownerId,
+      operationCount: screen.operationCount ?? screen.operations.length,
+      droppedOperations: screen.droppedOperations ?? 0,
+    })),
+  };
 }
 
 function getTerminalDirname(pathValue) {
@@ -1561,6 +1838,7 @@ function refreshDerivedSessionState() {
   terminalOpenButton.disabled = !hasKernel || state.terminal.busy;
   terminalOpenButton.textContent = hasTerminalInstance ? "Restart Terminal" : "Start Terminal";
   renderTerminalEditorState();
+  renderScreenState();
 
   const focused = state.windowModel.getActiveSession();
   artifactNode.textContent = focused ? `${focused.appId}@${focused.channel}` : "unloaded";
@@ -2739,6 +3017,111 @@ async function executeTerminalCommand(commandLine) {
       languageRaw: options.language,
     };
   };
+  const parseScreenInteger = (rawValue, fieldName, { min = -8192, max = 8192 } = {}) => {
+    if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+      throw new Error(`${fieldName} requires an integer value`);
+    }
+    const parsed = Number.parseInt(rawValue, 10);
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+      throw new Error(`${fieldName} must be an integer in range [${min}, ${max}]`);
+    }
+    return parsed;
+  };
+  const requireScreenId = (rawScreenId, fieldName = "screenId") => {
+    const screenId =
+      typeof rawScreenId === "string" && rawScreenId.trim().length > 0
+        ? rawScreenId.trim()
+        : typeof state.screen.activeScreenId === "string" && state.screen.activeScreenId.length > 0
+          ? state.screen.activeScreenId
+          : null;
+    if (!screenId) {
+      throw new Error(`${fieldName} is required (use screen.open first)`);
+    }
+    return screenId;
+  };
+  const syncScreenStateAsUserland = async ({ quiet = true } = {}) => {
+    if (!state.screen.instanceId) {
+      return null;
+    }
+    const listed = await sendRequestAsPrincipal(state.screen.instanceId, "kernel.screen.list", {
+      includeOperations: true,
+    });
+    applyScreenListSnapshot(listed, {
+      replace: true,
+    });
+    if (!quiet) {
+      appendScreenEventLog(`screen sync: ${listed.screenCount ?? state.screen.screens.size} screen(s)`);
+    }
+    return listed;
+  };
+  const ensureScreenRuntimeReady = async ({ restart = false, channel = state.screen.channel } = {}) => {
+    if (!state.kernelReady) {
+      throw new Error("Kernel is not ready");
+    }
+    const normalizedChannel = normalizeTerminalChannel(channel ?? state.screen.channel, "screen channel");
+    state.screen.channel = normalizedChannel;
+    if (restart && state.screen.instanceId) {
+      try {
+        await sendTerminalRequest("kernel.stop", {
+          instanceId: state.screen.instanceId,
+        });
+      } catch (error) {
+        appendLog("screen", `restart stop failed: ${error.message}`, "warn");
+      }
+      state.terminal.ownedInstances.delete(state.screen.instanceId);
+      state.screen.instanceId = null;
+      state.screen.activeScreenId = null;
+      state.screen.screens = new Map();
+    }
+    if (state.screen.instanceId) {
+      try {
+        const listed = await sendTerminalRequest("kernel.instances.list", {});
+        const instances = Array.isArray(listed.instances) ? listed.instances : [];
+        const matching = instances.find((entry) => entry.instanceId === state.screen.instanceId);
+        if (matching?.status === "running") {
+          state.screen.status = "ready";
+          await syncScreenStateAsUserland({
+            quiet: true,
+          });
+          renderWindowState();
+          return state.screen.instanceId;
+        }
+      } catch (_error) {
+        // stale screen instance gets replaced below.
+      }
+      state.terminal.ownedInstances.delete(state.screen.instanceId);
+      state.screen.instanceId = null;
+      state.screen.activeScreenId = null;
+      state.screen.screens = new Map();
+    }
+    state.screen.status = "starting";
+    renderWindowState();
+    try {
+      const install = await installOrUseInstalledPackage(state.screen.channel, state.screen.appId);
+      const spawn = await sendTerminalRequest("kernel.spawn", {
+        packageRef: install.packageRef,
+      });
+      state.screen.instanceId = spawn.instanceId;
+      state.screen.status = "ready";
+      state.terminal.ownedInstances.add(spawn.instanceId);
+      appendScreenEventLog(`screen app ready: ${spawn.instanceId} (${state.screen.channel})`);
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      renderWindowState();
+      return spawn.instanceId;
+    } catch (error) {
+      state.screen.status = "error";
+      renderWindowState();
+      throw error;
+    }
+  };
+  const sendScreenRequest = async (method, payload = {}, timeoutMs = 8000) => {
+    const screenInstanceId = await ensureScreenRuntimeReady();
+    return sendRequest(method, payload, [], timeoutMs, {
+      fromPrincipal: screenInstanceId,
+    });
+  };
 
   switch (command) {
     case "help":
@@ -2917,6 +3300,303 @@ async function executeTerminalCommand(commandLine) {
           describeTerminalStdioSession(session),
         ),
       };
+    case "screen.start": {
+      if (tokens.length > 2) {
+        throw new Error("screen.start usage: screen.start [channel]");
+      }
+      await ensureScreenRuntimeReady({
+        channel: tokens[1] ?? state.screen.channel,
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return describeScreenState();
+    }
+    case "screen.restart": {
+      if (tokens.length > 2) {
+        throw new Error("screen.restart usage: screen.restart [channel]");
+      }
+      await ensureScreenRuntimeReady({
+        restart: true,
+        channel: tokens[1] ?? state.screen.channel,
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return describeScreenState();
+    }
+    case "screen.status":
+      if (state.screen.instanceId) {
+        await syncScreenStateAsUserland({
+          quiet: true,
+        });
+      }
+      return describeScreenState();
+    case "screen.list": {
+      await ensureScreenRuntimeReady();
+      const listed = await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return {
+        ...describeScreenState(),
+        kernel: listed,
+      };
+    }
+    case "screen.open": {
+      if (tokens.length > 4) {
+        throw new Error("screen.open usage: screen.open [name] [width] [height]");
+      }
+      const name = tokens[1] ?? "screen";
+      const width = tokens[2] === undefined ? SCREEN_DEFAULT_WIDTH : parseScreenInteger(tokens[2], "screen.open width", {
+        min: 1,
+        max: 4096,
+      });
+      const height =
+        tokens[3] === undefined
+          ? SCREEN_DEFAULT_HEIGHT
+          : parseScreenInteger(tokens[3], "screen.open height", {
+              min: 1,
+              max: 4096,
+            });
+      const opened = await sendScreenRequest("kernel.screen.open", {
+        name,
+        width,
+        height,
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      appendScreenEventLog(`screen opened: ${opened?.screen?.screenId ?? "unknown"} (${width}x${height})`);
+      return opened;
+    }
+    case "screen.use":
+    case "screen.focus": {
+      const screenId = requireScreenId(tokens[1], "screen.use screenId");
+      const focused = await sendScreenRequest("kernel.screen.focus", {
+        screenId,
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      appendScreenEventLog(`screen focused: ${screenId}`);
+      return focused;
+    }
+    case "screen.clear": {
+      if (tokens.length > 3) {
+        throw new Error("screen.clear usage: screen.clear <screenId> [color]");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.clear screenId");
+      const color = tokens[2];
+      const result = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "clear",
+            color,
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return result;
+    }
+    case "screen.rect": {
+      if (tokens.length < 6 || tokens.length > 7) {
+        throw new Error("screen.rect usage: screen.rect <screenId> <x> <y> <width> <height> [color]");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.rect screenId");
+      const x = parseScreenInteger(tokens[2], "screen.rect x");
+      const y = parseScreenInteger(tokens[3], "screen.rect y");
+      const width = parseScreenInteger(tokens[4], "screen.rect width", {
+        min: 1,
+        max: 4096,
+      });
+      const height = parseScreenInteger(tokens[5], "screen.rect height", {
+        min: 1,
+        max: 4096,
+      });
+      const color = tokens[6];
+      const result = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "rect",
+            x,
+            y,
+            width,
+            height,
+            color,
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return result;
+    }
+    case "screen.pixel": {
+      if (tokens.length < 4 || tokens.length > 5) {
+        throw new Error("screen.pixel usage: screen.pixel <screenId> <x> <y> [color]");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.pixel screenId");
+      const x = parseScreenInteger(tokens[2], "screen.pixel x");
+      const y = parseScreenInteger(tokens[3], "screen.pixel y");
+      const color = tokens[4];
+      const result = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "pixel",
+            x,
+            y,
+            color,
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return result;
+    }
+    case "screen.line": {
+      if (tokens.length < 6 || tokens.length > 8) {
+        throw new Error("screen.line usage: screen.line <screenId> <x1> <y1> <x2> <y2> [color] [lineWidth]");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.line screenId");
+      const x1 = parseScreenInteger(tokens[2], "screen.line x1");
+      const y1 = parseScreenInteger(tokens[3], "screen.line y1");
+      const x2 = parseScreenInteger(tokens[4], "screen.line x2");
+      const y2 = parseScreenInteger(tokens[5], "screen.line y2");
+      const color = tokens[6];
+      const lineWidth =
+        tokens[7] === undefined ? undefined : parseScreenInteger(tokens[7], "screen.line lineWidth", { min: 1, max: 64 });
+      const result = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "line",
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            lineWidth,
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return result;
+    }
+    case "screen.text": {
+      if (tokens.length < 5) {
+        throw new Error("screen.text usage: screen.text <screenId> <x> <y> <text>");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.text screenId");
+      const x = parseScreenInteger(tokens[2], "screen.text x");
+      const y = parseScreenInteger(tokens[3], "screen.text y");
+      const text = tokens.slice(4).join(" ");
+      const result = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "text",
+            x,
+            y,
+            text,
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      return result;
+    }
+    case "screen.close": {
+      if (tokens.length !== 2) {
+        throw new Error("screen.close usage: screen.close <screenId>");
+      }
+      const screenId = requireScreenId(tokens[1], "screen.close screenId");
+      const result = await sendScreenRequest("kernel.screen.close", {
+        screenId,
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      appendScreenEventLog(`screen closed: ${screenId}`);
+      return result;
+    }
+    case "screen.demo": {
+      if (tokens.length > 2) {
+        throw new Error("screen.demo usage: screen.demo [screenId]");
+      }
+      await ensureScreenRuntimeReady();
+      let screenId = tokens[1] ?? state.screen.activeScreenId;
+      if (!screenId) {
+        const opened = await sendScreenRequest("kernel.screen.open", {
+          name: "demo",
+          width: SCREEN_DEFAULT_WIDTH,
+          height: SCREEN_DEFAULT_HEIGHT,
+        });
+        screenId = opened?.screen?.screenId ?? null;
+      }
+      screenId = requireScreenId(screenId, "screen.demo screenId");
+      const demoResult = await sendScreenRequest("kernel.screen.draw", {
+        screenId,
+        operations: [
+          {
+            kind: "clear",
+            color: "#0f172a",
+          },
+          {
+            kind: "rect",
+            x: 24,
+            y: 24,
+            width: 592,
+            height: 312,
+            color: "#111827",
+          },
+          {
+            kind: "rect",
+            x: 36,
+            y: 52,
+            width: 220,
+            height: 120,
+            color: "#2563eb",
+          },
+          {
+            kind: "line",
+            x1: 0,
+            y1: 0,
+            x2: 639,
+            y2: 359,
+            color: "#22c55e",
+            lineWidth: 2,
+          },
+          {
+            kind: "pixel",
+            x: 320,
+            y: 180,
+            color: "#f97316",
+          },
+          {
+            kind: "text",
+            x: 48,
+            y: 92,
+            text: "web-kernel screen demo",
+            color: "#e2e8f0",
+            font: "18px 'IBM Plex Mono', monospace",
+          },
+        ],
+      });
+      await syncScreenStateAsUserland({
+        quiet: true,
+      });
+      appendScreenEventLog(`screen demo rendered: ${screenId}`);
+      return demoResult;
+    }
     case "run":
     case "spawn": {
       const appId = normalizeTerminalAppId(requireArg(1, "appId"), "run appId");
@@ -3244,6 +3924,13 @@ async function executeTerminalCommand(commandLine) {
       state.terminal.ownedInstances.delete(instanceId);
       if (instanceId === state.terminal.editor.instanceId) {
         resetTerminalEditorState();
+      }
+      if (instanceId === state.screen.instanceId) {
+        state.screen.instanceId = null;
+        state.screen.status = "stopped";
+        state.screen.activeScreenId = null;
+        state.screen.screens = new Map();
+        appendScreenEventLog(`screen app stopped: ${instanceId}`);
       }
       if (instanceId === state.terminal.instanceId) {
         state.terminal.instanceId = null;
@@ -4478,6 +5165,7 @@ async function probePhase5() {
   const probeAssemblyScriptKernelPath = terminalPathToKernelPath(`${probeWorkspaceRoot}/main.ts`);
   let spawnedProbeInstanceId = null;
   let spawnedCompiledProbeInstanceId = null;
+  let probeScreenId = null;
   try {
     const createResult = await executeTerminalCommand(`app.create ${probeAppId} ${probeChannel}`);
     const createdPackageRef = createResult?.publish?.packageRef ?? null;
@@ -4707,6 +5395,75 @@ async function probePhase5() {
         `appId=${compiledProbeAppId}`,
       ),
     );
+
+    const screenStartResult = await executeTerminalCommand("screen.start");
+    const screenStartOk =
+      typeof screenStartResult?.instanceId === "string" &&
+      screenStartResult.instanceId.length > 0 &&
+      screenStartResult.status === "ready";
+    checks.push(
+      makeProbeCheck(
+        "Userland screen app bootstrap",
+        screenStartOk,
+        safeStringify({
+          instanceId: screenStartResult?.instanceId,
+          status: screenStartResult?.status,
+          screenCount: screenStartResult?.screenCount,
+        }),
+      ),
+    );
+
+    const screenOpenResult = await executeTerminalCommand(`screen.open ${probeAppId} 320 180`);
+    probeScreenId = screenOpenResult?.screen?.screenId ?? null;
+    const screenOpenOk =
+      typeof probeScreenId === "string" &&
+      screenOpenResult?.screen?.width === 320 &&
+      screenOpenResult?.screen?.height === 180;
+    checks.push(
+      makeProbeCheck(
+        "Userland screen surface open",
+        screenOpenOk,
+        safeStringify(screenOpenResult?.screen ?? null),
+      ),
+    );
+
+    if (screenOpenOk) {
+      const screenDemoResult = await executeTerminalCommand(`screen.demo ${probeScreenId}`);
+      const screenDemoOk =
+        screenDemoResult?.screen?.screenId === probeScreenId &&
+        screenDemoResult?.appliedOperationCount >= 1;
+      checks.push(
+        makeProbeCheck(
+          "Userland screen draw pipeline",
+          screenDemoOk,
+          safeStringify({
+            screenId: probeScreenId,
+            appliedOperationCount: screenDemoResult?.appliedOperationCount,
+            droppedOperationCount: screenDemoResult?.droppedOperationCount,
+          }),
+        ),
+      );
+
+      const screenListResult = await executeTerminalCommand("screen.list");
+      const screenListed =
+        Array.isArray(screenListResult?.screens) &&
+        screenListResult.screens.some((screen) => screen.screenId === probeScreenId);
+      const canvasStateVisible =
+        state.screen.activeScreenId === probeScreenId &&
+        state.screen.screens.has(probeScreenId) &&
+        state.screen.screens.get(probeScreenId)?.operations?.length > 0;
+      checks.push(
+        makeProbeCheck(
+          "Screen state visibility in terminal + canvas",
+          screenListed && canvasStateVisible,
+          safeStringify({
+            listed: screenListed,
+            activeScreenId: state.screen.activeScreenId,
+            operationCount: state.screen.screens.get(probeScreenId)?.operations?.length ?? 0,
+          }),
+        ),
+      );
+    }
   } catch (error) {
     checks.push(
       makeProbeCheck(
@@ -4736,6 +5493,14 @@ async function probePhase5() {
         // Probe cleanup should not fail the phase by itself.
       }
       state.terminal.ownedInstances.delete(spawnedProbeInstanceId);
+    }
+
+    if (typeof probeScreenId === "string") {
+      try {
+        await executeTerminalCommand(`screen.close ${probeScreenId}`);
+      } catch (_error) {
+        // Probe cleanup should not fail the phase by itself.
+      }
     }
 
     if (
@@ -5004,6 +5769,14 @@ async function handleWorkerReady(payload) {
     renderWindowState();
   }
 
+  try {
+    await refreshScreenStateFromKernel({
+      quiet: true,
+    });
+  } catch (error) {
+    appendLog("screen", `initial sync failed: ${error.message}`, "warn");
+  }
+
   const active = state.windowModel.getActiveSession();
   if (active) {
     setStatus("ready", `Kernel ready. Active: ${active.title}`);
@@ -5049,6 +5822,18 @@ function handleKernelEvent(envelope) {
           void closeTerminalStdioSession(instanceId, {
             quiet: true,
           });
+        }
+        if (state.screen.instanceId === instanceId) {
+          if (status === "running") {
+            state.screen.status = "ready";
+          } else {
+            state.screen.status = status;
+            state.terminal.ownedInstances.delete(instanceId);
+            state.screen.instanceId = null;
+            state.screen.activeScreenId = null;
+            state.screen.screens = new Map();
+            appendScreenEventLog(`screen app lifecycle: ${instanceId} -> ${status}`);
+          }
         }
       }
       renderWindowState();
@@ -5107,6 +5892,21 @@ function handleKernelEvent(envelope) {
       appendLog("stdio", `${payload.event ?? "event"} ${subject}${reason}`);
       break;
     }
+    case "runtime.screen": {
+      const payload = envelope.payload ?? {};
+      appendLog("screen", `${payload.event ?? "event"} (${payload.screenId ?? payload.activeScreenId ?? "n/a"})`);
+      appendScreenEventLog(
+        `${payload.event ?? "event"}${payload.screenId ? ` ${payload.screenId}` : ""}${
+          payload.reason ? ` (${payload.reason})` : ""
+        }`,
+      );
+      void refreshScreenStateFromKernel({
+        quiet: true,
+      }).catch((error) => {
+        appendLog("screen", `event sync failed: ${error.message}`, "warn");
+      });
+      break;
+    }
     default:
       appendLog("kernel", `event ${envelope.method}`);
       break;
@@ -5120,6 +5920,14 @@ function initializeWorker() {
   state.terminal.instanceId = null;
   state.terminal.status = "booting";
   state.terminal.busy = false;
+  state.screen.instanceId = null;
+  state.screen.status = "idle";
+  state.screen.activeScreenId = null;
+  state.screen.screens = new Map();
+  state.screen.events = [];
+  if (screenLogNode) {
+    screenLogNode.textContent = "No screen events yet. Use `screen.start` and `screen.open` in terminal.";
+  }
   resetTerminalGuardrails();
   updateRuntimeModeNodes();
 

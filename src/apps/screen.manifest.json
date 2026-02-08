@@ -1,0 +1,8 @@
+{
+  "id": "user.screen",
+  "name": "Userland Screen",
+  "version": "0.1.0",
+  "entry": "demo-app.wasm",
+  "requiredCapabilities": ["log", "ipc", "proc"],
+  "description": "A userland screen utility package that can open and draw into kernel-managed canvas surfaces."
+}

@@ -323,6 +323,34 @@
         line-height: 1.35;
       }
 
+      .screen-panel {
+        display: grid;
+        gap: 0.6rem;
+      }
+
+      .screen-canvas-wrap {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #020617;
+        padding: 0.55rem;
+      }
+
+      #screen-canvas {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        border-radius: 8px;
+        background: #030712;
+        image-rendering: pixelated;
+      }
+
+      #screen-log {
+        min-height: 88px;
+        max-height: 20vh;
+        margin-top: 0;
+        font-family: "IBM Plex Mono", "SFMono-Regular", ui-monospace, monospace;
+      }
+
       .editor-grid {
         display: grid;
         gap: 0.55rem;
@@ -493,6 +521,27 @@
               <button id="terminal-editor-close-btn" type="button" class="warn" disabled>Discard &amp; Close</button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>System Screen</h2>
+        <p class="hint">
+          Canvas-backed screen surface driven by the <code>user.screen</code> package and terminal <code>screen.*</code>
+          utilities.
+        </p>
+        <div class="screen-panel">
+          <div class="meta">
+            <p>Screen App: <strong id="screen-app-id">user.screen</strong></p>
+            <p>Screen Status: <strong id="screen-status">idle</strong></p>
+            <p>Screen Instance: <strong id="screen-instance">none</strong></p>
+            <p>Active Screen: <strong id="screen-active">none</strong></p>
+            <p>Canvas Size: <strong id="screen-dimensions">640x360</strong></p>
+          </div>
+          <div class="screen-canvas-wrap">
+            <canvas id="screen-canvas" width="640" height="360" aria-label="System screen canvas"></canvas>
+          </div>
+          <pre id="screen-log" aria-live="polite">No screen events yet. Use `screen.start` and `screen.open` in terminal.</pre>
         </div>
       </section>
 

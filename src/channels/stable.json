@@ -62,6 +62,16 @@
         "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
         "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
       }
+    },
+    "user.screen": {
+      "manifest": {
+        "digest": "sha256:f6ce61fabed775355ab11d9072531b5c60128c57e8b379d7f736d2d22d341b1c",
+        "url": "../apps/sha256/f6ce61fabed775355ab11d9072531b5c60128c57e8b379d7f736d2d22d341b1c/manifest.json"
+      },
+      "module": {
+        "digest": "sha256:93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476",
+        "url": "../apps/sha256/93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476/module.wasm"
+      }
     }
   }
 }

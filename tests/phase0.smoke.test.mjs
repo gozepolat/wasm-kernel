@@ -23,10 +23,12 @@ test("phase0 smoke: boot -> install -> spawn -> IPC -> log", async () => {
   assert.ok(channel.apps["user.terminal"], "expected stable channel entry for terminal package");
   assert.ok(channel.apps["user.editor"], "expected stable channel entry for editor package");
   assert.ok(channel.apps["user.compiler"], "expected stable channel entry for compiler package");
+  assert.ok(channel.apps["user.screen"], "expected stable channel entry for screen package");
   assert.ok(
     loaderSource.includes("app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]"),
     "expected terminal help coverage for app.compile",
   );
+  assert.ok(loaderSource.includes("screen.open [name] [width] [height]"), "expected terminal help coverage for screen.open");
   const shellHtml = await readFile(new URL("../src/shell/index.html", import.meta.url), "utf8");
   assert.ok(shellHtml.includes("\"assemblyscript/asc\""), "expected import map entry for assemblyscript/asc");
 

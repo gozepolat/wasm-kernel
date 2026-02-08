@@ -90,7 +90,7 @@ Phase probe coverage:
 - Phase 2: storage mounts, persistence status, `/tmp` behavior, `/pkg` immutability, export/import path
 - Phase 3: channel resolution, digest install/index, spawn source restriction, service worker path
 - Phase 4: net handles/policies, HTTP/WS policy enforcement, live HTTP path, net observability
-- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, terminal app factory (`app.create`/`app.publish`/`app.compile`/`run`), terminal editor flow (`nano`/save/close), and window model transitions
+- Phase 5: window layout persistence, runtime mode semantics, signature policy visibility, terminal app factory (`app.create`/`app.publish`/`app.compile`/`run`), terminal editor flow (`nano`/save/close), userland screen utilities (`screen.*`) + canvas rendering, and window model transitions
 
 ## Userland terminal CLI
 
@@ -99,9 +99,10 @@ The shell now includes a `Userland Terminal` panel backed by the `user.terminal`
 - Terminal app manifest: `src/apps/terminal.manifest.json`
 - Editor app manifest: `src/apps/editor.manifest.json`
 - Compiler app manifest: `src/apps/compiler.manifest.json`
+- Screen app manifest: `src/apps/screen.manifest.json`
 - Required capabilities: `log`, `ipc`, `proc`
 - CLI requests execute from the terminal app principal (not ambient shell authority)
-- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`), stdio routing controls (`stdio.attach`, `stdin`, `stdio.detach`, `stdio.list`), userland app authoring (`app.create`, `app.publish`, `app.compile`), and terminal editor controls (`nano`, `editor.save`, `editor.close`, `editor.status`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
+- Supported commands include Linux-style process/package/fs/network control (`ps`, `run`, `kill`, `pwd`, `cd`, `ls`, `cat`, `touch`, `echo >`, `mkdir`, `rm`, `chmod`, `resolve`, `install`, `packages`, `netstat`, `df`), stdio routing controls (`stdio.attach`, `stdin`, `stdio.detach`, `stdio.list`), screen utilities (`screen.start`, `screen.open`, `screen.list`, `screen.use`, `screen.clear`, `screen.rect`, `screen.pixel`, `screen.line`, `screen.text`, `screen.close`, `screen.demo`), userland app authoring (`app.create`, `app.publish`, `app.compile`), and terminal editor controls (`nano`, `editor.save`, `editor.close`, `editor.status`); `ls` supports combined `-l/-a/-h/-t` flags (for example `ls -laht`)
 - Linux-style permission guardrails are enforced for terminal fs operations (owner/group/mode checks with `EACCES`/`EPERM` semantics).
 - `app.create <appId> [channel]` scaffolds `/home/user_id/apps/<appId>/` (`manifest.json`, `module.wasm`, `main.wks`, `main.ts`, `README.md`) and publishes the app through `kernel.package.publish`.
 - `app.publish <appId> [channel]` republishes edited scaffold files (`manifest.json`, `module.wasm`) into digest-addressed `/pkg` artifacts.
@@ -111,40 +112,81 @@ The shell now includes a `Userland Terminal` panel backed by the `user.terminal`
 - `stdin <instanceId> <text>` writes terminal input into an attached app stdin pipe (newline is appended by default).
 - `nano <path> [channel]` installs/spawns `user.editor`, opens an editor buffer, and allows save/close with keyboard shortcuts (`Ctrl/Cmd+S`, `Ctrl/Cmd+Q`, `Ctrl/Cmd+X`).
 - The editor provides simple syntax-highlighted preview (`json`, `javascript`, `markdown`, fallback text) and saves files through capability-gated kernel fs APIs.
+- `screen.start [channel]` installs/spawns `user.screen` and enables userland-issued `kernel.screen.*` requests.
+- `screen.open`, `screen.rect`, `screen.line`, `screen.pixel`, `screen.text`, and `screen.clear` draw onto the shell canvas panel while keeping ownership and proxy checks in kernel.
+- `screen.list` and `screen.status` expose active surfaces (id, dimensions, operation counts) and the currently focused screen.
 
-Example flow:
+Example flow (AssemblyScript circle on canvas):
 
 ```bash
-app.create user.hello user
-nano /home/user_id/apps/user.hello/main.ts
-app.compile --lang assemblyscript /home/user_id/apps/user.hello/main.ts user.hello-compiled user
-run user.hello-compiled user
+screen.start user
+screen.open asm-circle 320 240
+app.create user.circle user
+nano /home/user_id/apps/user.circle/main.ts
+app.compile --lang assemblyscript /home/user_id/apps/user.circle/main.ts user.circle user
+run user.circle user
 ```
 
-Sample AssemblyScript file (`/home/user_id/apps/user.hello/main.ts`):
+Sample AssemblyScript file (`/home/user_id/apps/user.circle/main.ts`):
 
 ```ts
-// kernel.name: Hello AssemblyScript
+// kernel.name: AssemblyScript Circle Plotter
 // kernel.version: 0.1.0
-// kernel.description: Sample AssemblyScript app compiled in userland.
+// kernel.description: Emits midpoint-circle coordinates for canvas rendering.
 // kernel.capabilities: log, ipc
 
-export function main(value: i32 = 7): i32 {
-  trace("hello from AssemblyScript");
-  if (value > 10) {
-    return value * 2;
+const CENTER_X: i32 = 160;
+const CENTER_Y: i32 = 120;
+const RADIUS: i32 = 72;
+
+function emitCirclePoints(cx: i32, cy: i32, x: i32, y: i32): void {
+  trace("circle.pixel", 2, cx + x, cy + y);
+  trace("circle.pixel", 2, cx + y, cy + x);
+  trace("circle.pixel", 2, cx - y, cy + x);
+  trace("circle.pixel", 2, cx - x, cy + y);
+  trace("circle.pixel", 2, cx - x, cy - y);
+  trace("circle.pixel", 2, cx - y, cy - x);
+  trace("circle.pixel", 2, cx + y, cy - x);
+  trace("circle.pixel", 2, cx + x, cy - y);
+}
+
+export function main(): i32 {
+  let x = RADIUS;
+  let y = 0;
+  let decision = 1 - x;
+
+  trace("circle.ready", 3, CENTER_X, CENTER_Y, RADIUS);
+
+  while (x >= y) {
+    emitCirclePoints(CENTER_X, CENTER_Y, x, y);
+    y += 1;
+    if (decision < 0) {
+      decision += 2 * y + 1;
+    } else {
+      x -= 1;
+      decision += 2 * (y - x + 1);
+    }
   }
-  return value + 1;
+
+  return 0;
 }
 ```
 
-Note: `log()` is not a built-in AssemblyScript function. Use `trace(...)` for stdout-style output.
+Note: `log()` is not a built-in AssemblyScript function. Use `trace(...)` for stdout-style output. Circle drawing is done with `screen.pixel` commands (there is no direct circle primitive).
 
-Compile + run:
+Compile + run + render to canvas:
 
 ```bash
-app.compile --lang assemblyscript /home/user_id/apps/user.hello/main.ts user.hello user
-run user.hello user
+app.compile --lang assemblyscript /home/user_id/apps/user.circle/main.ts user.circle user
+run user.circle user
+screen.list
+screen.clear screen-1 #020617
+# for each `stdout | circle.pixel X Y` line, run `screen.pixel <screenId> X Y #38bdf8`
+screen.pixel screen-1 232 120 #38bdf8
+screen.pixel screen-1 160 192 #38bdf8
+screen.pixel screen-1 88 120 #38bdf8
+screen.pixel screen-1 160 48 #38bdf8
+screen.text screen-1 16 20 "AssemblyScript circle"
 ```
 
 `run` now streams stdio pipe output in terminal and preserves captured streams in the spawn payload, for example:
@@ -152,7 +194,11 @@ run user.hello user
 ```text
 # app-7 execution: ok (entrypoint=main)
 # stdout:
-stdout | hello from AssemblyScript
+stdout | circle.ready 160 120 72
+stdout | circle.pixel 232 120
+stdout | circle.pixel 160 192
+stdout | circle.pixel 88 120
+stdout | circle.pixel 160 48
 ```
 
 ## State diagrams
@@ -224,6 +270,7 @@ stateDiagram-v2
 - Userland terminal package (`user.terminal`) provides a command line bridge for runtime/package/fs operations.
 - Userland editor package (`user.editor`) is spawned from terminal `nano` for local text editing with simple syntax highlighting.
 - Userland compiler package (`user.compiler`) is spawned from terminal `app.compile` for script-to-Wasm compilation and local package publication.
+- Userland screen package (`user.screen`) is spawned from terminal `screen.start` to drive kernel-managed canvas surfaces via `screen.*`.
 - Optional AssemblyScript compilation support is enabled through browser import-map entries and on-demand `assemblyscript/asc` loading.
 - Local userland app publishing is available through `kernel.package.publish` (capability-gated by `proc:spawn`).
 - Signature metadata fields supported in pointers/manifests: `sig`, `keyId`, `alg`.
