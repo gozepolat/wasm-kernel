@@ -102,7 +102,8 @@ case "${MODE}" in
     echo "[run.sh] running phase6 hardening drills"
     "${ROOT_DIR}/scripts/storage_eviction_drill.sh"
     "${ROOT_DIR}/scripts/rehearse_channel_rollback.sh"
-    "${ROOT_DIR}/scripts/validate_signature_policy.sh" "config/signature-policy.release.json"
+    "${ROOT_DIR}/scripts/validate_signature_policy.sh" "config/signature-policy.release.json" "release"
+    "${ROOT_DIR}/scripts/validate_signature_policy.sh" "config/signature-policy.dev.json" "dev"
     ;;
   clean)
     echo "[run.sh] removing dist"

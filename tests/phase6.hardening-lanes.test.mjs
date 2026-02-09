@@ -218,6 +218,19 @@ test("phase6: browser matrix and release checklist are versioned and actionable"
     assert.ok(browser.requiredGates.includes("phase6.storage-eviction-recovery"));
   }
 
+  assert.equal(typeof browserMatrix.execution?.cadence, "string");
+  assert.ok(browserMatrix.execution.cadence.length > 0);
+  assert.equal(typeof browserMatrix.execution?.owner, "string");
+  assert.ok(browserMatrix.execution.owner.length > 0);
+  assert.equal(Number.isInteger(browserMatrix.execution?.evidenceRetentionDays), true);
+  assert.ok(browserMatrix.execution.evidenceRetentionDays > 0);
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.environment, "string");
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.reproSteps, "string");
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.expectedResult, "string");
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.actualResult, "string");
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.severity, "string");
+  assert.equal(typeof browserMatrix.execution?.triageTemplate?.rollbackImpact, "string");
+
   const releaseChecklist = JSON.parse(
     await readFile(new URL("../config/release-checklist.json", import.meta.url), "utf8"),
   );
@@ -226,6 +239,31 @@ test("phase6: browser matrix and release checklist are versioned and actionable"
   const checklistGateIds = new Set(releaseChecklist.gates.map((gate) => gate.id));
   assert.ok(checklistGateIds.has("rollback.pointer-rehearsal"));
   assert.ok(checklistGateIds.has("signature.trust-store-validation"));
+  const signatureGate = releaseChecklist.gates.find((gate) => gate.id === "signature.trust-store-validation");
+  assert.ok(signatureGate);
+  assert.match(signatureGate.command, /config\/signature-policy\.release\.json/);
+  assert.match(signatureGate.command, /\srelease(\s|$)/);
+});
+
+test("phase6: signature policy profiles keep dev permissive and release hardened", async () => {
+  const devPolicy = JSON.parse(
+    await readFile(new URL("../config/signature-policy.dev.json", import.meta.url), "utf8"),
+  );
+  assert.equal(devPolicy.profile, "dev");
+  assert.equal(devPolicy.defaultMode, "allow-unsigned");
+
+  const releasePolicy = JSON.parse(
+    await readFile(new URL("../config/signature-policy.release.json", import.meta.url), "utf8"),
+  );
+  assert.equal(releasePolicy.profile, "release");
+  assert.ok(Object.keys(releasePolicy.trustedKeys ?? {}).length > 0);
+  const hardenedRules = [
+    ...Object.values(releasePolicy.channels ?? {}),
+    ...Object.values(releasePolicy.apps ?? {}),
+  ].filter((rule) => rule && typeof rule === "object" && rule.mode === "require-trusted");
+  const releaseModeRequiresTrusted =
+    releasePolicy.defaultMode === "require-trusted" || hardenedRules.length > 0;
+  assert.equal(releaseModeRequiresTrusted, true);
 });
 
 test("phase6: storage eviction drill validates /pkg re-fetch and /data import restore", async () => {

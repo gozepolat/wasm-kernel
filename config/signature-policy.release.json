@@ -1,4 +1,5 @@
 {
+  "profile": "release",
   "defaultMode": "allow-unsigned",
   "trustedKeys": {
     "publisher-placeholder": {
@@ -6,6 +7,13 @@
       "keyBase64": "cGxhY2Vob2xkZXI="
     }
   },
-  "channels": {},
+  "channels": {
+    "stable": {
+      "mode": "require-trusted",
+      "allowedKeyIds": [
+        "publisher-placeholder"
+      ]
+    }
+  },
   "apps": {}
 }

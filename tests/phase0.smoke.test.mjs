@@ -28,6 +28,30 @@ test("phase0 smoke: boot -> install -> spawn -> IPC -> log", async () => {
     loaderSource.includes("app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]"),
     "expected terminal help coverage for app.compile",
   );
+  assert.ok(
+    loaderSource.includes("ls /home/user_id/example_apps/assemblyscript"),
+    "expected terminal help coverage for seeded example workspace",
+  );
+  assert.ok(
+    loaderSource.includes("TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_PROGRAMS"),
+    "expected seeded AssemblyScript example definitions in loader",
+  );
+  assert.ok(loaderSource.includes("queueTerminalAutoCanvasLine"), "expected auto-canvas parser for stdout draw commands");
+  assert.ok(
+    loaderSource.includes("screen.pixel X Y [color]"),
+    "expected example guidance for auto-canvas screen.pixel protocol",
+  );
+  assert.ok(
+    loaderSource.includes("decision += 2 * (y - x) + 1;"),
+    "expected circle plotter midpoint decision update to use canonical step formula",
+  );
+  assert.ok(
+    !loaderSource.includes("\"      decision += 2 * (y - x + 1);\","),
+    "expected stale circle plotter midpoint source line to be removed",
+  );
+  for (const fileName of ["hello_trace.ts", "fibonacci_trace.ts", "prime_scan.ts", "circle_plotter.ts"]) {
+    assert.ok(loaderSource.includes(fileName), `expected example source entry for ${fileName}`);
+  }
   assert.ok(loaderSource.includes("screen.open [name] [width] [height]"), "expected terminal help coverage for screen.open");
   const shellHtml = await readFile(new URL("../src/shell/index.html", import.meta.url), "utf8");
   assert.ok(shellHtml.includes("\"assemblyscript/asc\""), "expected import map entry for assemblyscript/asc");

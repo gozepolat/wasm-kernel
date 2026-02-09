@@ -1,0 +1,7 @@
+{
+  "profile": "dev",
+  "defaultMode": "allow-unsigned",
+  "trustedKeys": {},
+  "channels": {},
+  "apps": {}
+}

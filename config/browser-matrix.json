@@ -62,6 +62,17 @@
     "baselineServeCommand": "./run.sh serve",
     "performanceServeCommand": "./run.sh serve-performance",
     "probeWorkflow": "Use shell Phase Debugger and targeted drill scripts for each required gate.",
-    "evidenceArtifact": "artifacts/browser-matrix-report.json"
+    "evidenceArtifact": "artifacts/browser-matrix-report.json",
+    "cadence": "Run before each release and during a monthly baseline-health sweep.",
+    "owner": "release-engineering",
+    "evidenceRetentionDays": 90,
+    "triageTemplate": {
+      "environment": "Browser channel/version + host OS + mode (baseline/performance).",
+      "reproSteps": "Exact commands and UI probe steps required to reproduce the failure.",
+      "expectedResult": "Expected gate outcome according to DESIGN.md and release checklist.",
+      "actualResult": "Observed failure output including error code/event and failing gate.",
+      "severity": "release-blocker | high | medium | low",
+      "rollbackImpact": "Whether fallback to previous pointer/artifacts restores baseline behavior."
+    }
   }
 }

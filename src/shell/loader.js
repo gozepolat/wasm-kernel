@@ -120,6 +120,14 @@ const TERMINAL_INITIAL_CWD = "/home/user_id";
 const TERMINAL_HOME_PATH = "/home/user_id";
 const TERMINAL_HOME_KERNEL_PATH = "/data/home/user_id";
 const TERMINAL_APP_WORKSPACE_DIR = `${TERMINAL_HOME_PATH}/apps`;
+const TERMINAL_EXAMPLE_WORKSPACE_DIR = `${TERMINAL_HOME_PATH}/example_apps`;
+const TERMINAL_EXAMPLE_WORKSPACE_KERNEL_DIR = `${TERMINAL_HOME_KERNEL_PATH}/example_apps`;
+const TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR = `${TERMINAL_EXAMPLE_WORKSPACE_DIR}/assemblyscript`;
+const TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_KERNEL_DIR = `${TERMINAL_EXAMPLE_WORKSPACE_KERNEL_DIR}/assemblyscript`;
+const TERMINAL_EXAMPLE_README_PATH = `${TERMINAL_EXAMPLE_WORKSPACE_DIR}/README.md`;
+const TERMINAL_EXAMPLE_README_KERNEL_PATH = `${TERMINAL_EXAMPLE_WORKSPACE_KERNEL_DIR}/README.md`;
+const CIRCLE_PLOTTER_STALE_DECISION_LINE = "decision += 2 * (y - x + 1);";
+const CIRCLE_PLOTTER_CANONICAL_DECISION_LINE = "decision += 2 * (y - x) + 1;";
 const TERMINAL_ROOT_USER = "root";
 const TERMINAL_ROOT_GROUP = "root";
 const TERMINAL_USER = "user_id";
@@ -161,6 +169,152 @@ const TERMINAL_COMPILER_ASSEMBLYSCRIPT_TEMPLATE = Object.freeze([
   "  return value + 1;",
   "}",
 ]);
+const TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_PROGRAMS = Object.freeze([
+  Object.freeze({
+    fileName: "hello_trace.ts",
+    appId: "user.examples.hello",
+    summary: "Basic trace output + deterministic return value",
+    source: [
+      "// kernel.name: Example Hello Trace",
+      "// kernel.version: 0.1.0",
+      "// kernel.description: Emits trace output and returns a deterministic sum.",
+      "// kernel.capabilities: log, ipc",
+      "",
+      "export function main(): i32 {",
+      "  const left: i32 = 19;",
+      "  const right: i32 = 23;",
+      "  const sum: i32 = left + right;",
+      "",
+      "  trace(\"hello.input\", 2, left, right);",
+      "  trace(\"hello.sum\", 1, sum);",
+      "",
+      "  return sum;",
+      "}",
+    ].join("\n"),
+  }),
+  Object.freeze({
+    fileName: "fibonacci_trace.ts",
+    appId: "user.examples.fibonacci",
+    summary: "Looping arithmetic + repeated trace output",
+    source: [
+      "// kernel.name: Example Fibonacci Trace",
+      "// kernel.version: 0.1.0",
+      "// kernel.description: Emits fibonacci terms to terminal stdout.",
+      "// kernel.capabilities: log, ipc",
+      "",
+      "const TERMS: i32 = 12;",
+      "",
+      "export function main(): i32 {",
+      "  let previous: i32 = 0;",
+      "  let current: i32 = 1;",
+      "",
+      "  trace(\"fib.term\", 2, 0, previous);",
+      "  for (let index: i32 = 1; index < TERMS; index += 1) {",
+      "    trace(\"fib.term\", 2, index, current);",
+      "    const next: i32 = previous + current;",
+      "    previous = current;",
+      "    current = next;",
+      "  }",
+      "",
+      "  trace(\"fib.done\", 1, TERMS);",
+      "  return current;",
+      "}",
+    ].join("\n"),
+  }),
+  Object.freeze({
+    fileName: "prime_scan.ts",
+    appId: "user.examples.primes",
+    summary: "Branching + nested loops + custom helper functions",
+    source: [
+      "// kernel.name: Example Prime Scan",
+      "// kernel.version: 0.1.0",
+      "// kernel.description: Scans numbers and traces prime hits.",
+      "// kernel.capabilities: log, ipc",
+      "",
+      "const LIMIT: i32 = 50;",
+      "",
+      "function isPrime(value: i32): bool {",
+      "  if (value < 2) {",
+      "    return false;",
+      "  }",
+      "  if (value === 2) {",
+      "    return true;",
+      "  }",
+      "  if (value % 2 === 0) {",
+      "    return false;",
+      "  }",
+      "  let divisor: i32 = 3;",
+      "  while (divisor * divisor <= value) {",
+      "    if (value % divisor === 0) {",
+      "      return false;",
+      "    }",
+      "    divisor += 2;",
+      "  }",
+      "  return true;",
+      "}",
+      "",
+      "export function main(): i32 {",
+      "  let count: i32 = 0;",
+      "  for (let value: i32 = 2; value <= LIMIT; value += 1) {",
+      "    if (!isPrime(value)) {",
+      "      continue;",
+      "    }",
+      "    count += 1;",
+      "    trace(\"prime.value\", 1, value);",
+      "  }",
+      "  trace(\"prime.count\", 1, count);",
+      "  return count;",
+      "}",
+    ].join("\n"),
+  }),
+  Object.freeze({
+    fileName: "circle_plotter.ts",
+    appId: "user.examples.circle",
+    summary: "Midpoint circle coordinates for screen.pixel rendering",
+    source: [
+      "// kernel.name: AssemblyScript Circle Plotter",
+      "// kernel.version: 0.1.0",
+      "// kernel.description: Emits midpoint-circle coordinates for canvas rendering.",
+      "// kernel.capabilities: log, ipc",
+      "",
+      "const CENTER_X: i32 = 160;",
+      "const CENTER_Y: i32 = 120;",
+      "const RADIUS: i32 = 72;",
+      "",
+      "function emitCirclePoints(cx: i32, cy: i32, x: i32, y: i32): void {",
+      "  trace(\"circle.pixel\", 2, cx + x, cy + y);",
+      "  trace(\"circle.pixel\", 2, cx + y, cy + x);",
+      "  trace(\"circle.pixel\", 2, cx - y, cy + x);",
+      "  trace(\"circle.pixel\", 2, cx - x, cy + y);",
+      "  trace(\"circle.pixel\", 2, cx - x, cy - y);",
+      "  trace(\"circle.pixel\", 2, cx - y, cy - x);",
+      "  trace(\"circle.pixel\", 2, cx + y, cy - x);",
+      "  trace(\"circle.pixel\", 2, cx + x, cy - y);",
+      "}",
+      "",
+      "export function main(): i32 {",
+      "  let x = RADIUS;",
+      "  let y = 0;",
+      "  let decision = 1 - x;",
+      "",
+      "  trace(\"circle.ready\", 3, CENTER_X, CENTER_Y, RADIUS);",
+      "",
+      "  while (x >= y) {",
+      "    emitCirclePoints(CENTER_X, CENTER_Y, x, y);",
+      "    y += 1;",
+      "    if (decision < 0) {",
+      "      decision += 2 * y + 1;",
+      "    } else {",
+      "      x -= 1;",
+      `      ${CIRCLE_PLOTTER_CANONICAL_DECISION_LINE}`,
+      "    }",
+      "  }",
+      "",
+      "  return 0;",
+      "}",
+    ].join("\n"),
+  }),
+]);
 const TERMINAL_COMPILER_LANGUAGE_ALIASES = Object.freeze({
   as: "assemblyscript",
   asc: "assemblyscript",
@@ -194,7 +348,10 @@ const TERMINAL_STDIO_POLL_INTERVAL_MS = 120;
 const TERMINAL_STDIO_READ_LIMIT = 32;
 const SCREEN_DEFAULT_WIDTH = 640;
 const SCREEN_DEFAULT_HEIGHT = 360;
+const SCREEN_DEFAULT_BACKGROUND_COLOR = "#030712";
 const SCREEN_LOG_LIMIT = 24;
+const TERMINAL_AUTO_CANVAS_BATCH_SIZE = 64;
+const TERMINAL_AUTO_CANVAS_DEFAULT_COLOR = "#38bdf8";
 const TERMINAL_EDITOR_JS_KEYWORD_PATTERN =
   /\b(?:async|await|break|case|catch|class|const|continue|default|else|export|extends|false|finally|for|function|if|import|let|new|null|return|static|super|switch|this|throw|true|try|typeof|var|while)\b/g;
 const TERMINAL_EDITOR_JSON_LITERAL_PATTERN = /\b(?:true|false|null)\b/g;
@@ -226,6 +383,7 @@ const TERMINAL_HELP_LINES = Object.freeze([
   "app.create <appId> [channel]",
   "app.publish <appId> [channel]",
   "app.compile [--lang <wks|assemblyscript>] <scriptPath> <appId> [channel]",
+  "ls /home/user_id/example_apps/assemblyscript",
   "kill <instanceId>",
   "ls [-laht] [path]",
   "stat <path>",
@@ -286,10 +444,12 @@ const state = {
     permissions: createInitialTerminalPermissions(),
     ownedInstances: new Set(),
     stdioSessions: new Map(),
+    autoCanvas: createInitialTerminalAutoCanvasState(),
     editor: createInitialTerminalEditorState(),
     busy: false,
     history: [],
     historyIndex: 0,
+    exampleWorkspaceSeededFor: null,
   },
   screen: createInitialScreenState(),
   windowModel: new WindowSessionModel({
@@ -434,6 +594,7 @@ function appendTerminalSpawnExecution(spawnResult) {
         continue;
       }
       appendTerminalOutput(`stdout | ${line}`);
+      queueTerminalAutoCanvasLine(line);
     }
   }
 
@@ -463,6 +624,111 @@ function canManageTerminalInstance(instanceId) {
     return false;
   }
   return instanceId === state.terminal.instanceId || state.terminal.ownedInstances.has(instanceId);
+}
+
+function createInitialTerminalAutoCanvasState() {
+  return {
+    queuedOperations: [],
+    flushing: false,
+    warnedMissingScreen: false,
+  };
+}
+
+function parseAutoCanvasStdoutLine(line) {
+  const text = typeof line === "string" ? line.trim() : "";
+  if (text.length === 0) {
+    return null;
+  }
+
+  const circleMatch = /^circle\.pixel\s+(-?\d+)\s+(-?\d+)$/u.exec(text);
+  if (circleMatch) {
+    return {
+      kind: "pixel",
+      x: Number.parseInt(circleMatch[1], 10),
+      y: Number.parseInt(circleMatch[2], 10),
+      color: TERMINAL_AUTO_CANVAS_DEFAULT_COLOR,
+    };
+  }
+
+  const screenMatch = /^screen\.pixel\s+(-?\d+)\s+(-?\d+)(?:\s+(\S+))?$/u.exec(text);
+  if (screenMatch) {
+    return {
+      kind: "pixel",
+      x: Number.parseInt(screenMatch[1], 10),
+      y: Number.parseInt(screenMatch[2], 10),
+      color: screenMatch[3] ?? TERMINAL_AUTO_CANVAS_DEFAULT_COLOR,
+    };
+  }
+
+  return null;
+}
+
+function getActiveScreenDrawContext() {
+  if (typeof state.screen.instanceId !== "string" || state.screen.instanceId.length === 0) {
+    return null;
+  }
+  if (typeof state.screen.activeScreenId !== "string" || state.screen.activeScreenId.length === 0) {
+    return null;
+  }
+  return {
+    instanceId: state.screen.instanceId,
+    screenId: state.screen.activeScreenId,
+  };
+}
+
+async function flushTerminalAutoCanvasQueue() {
+  const autoCanvas = state.terminal.autoCanvas;
+  if (!autoCanvas || autoCanvas.flushing) {
+    return;
+  }
+  autoCanvas.flushing = true;
+
+  try {
+    while (autoCanvas.queuedOperations.length > 0) {
+      const drawContext = getActiveScreenDrawContext();
+      if (!drawContext) {
+        autoCanvas.queuedOperations = [];
+        break;
+      }
+      const operations = autoCanvas.queuedOperations.splice(0, TERMINAL_AUTO_CANVAS_BATCH_SIZE);
+      await sendRequest(
+        "kernel.screen.draw",
+        {
+          screenId: drawContext.screenId,
+          operations,
+        },
+        [],
+        8000,
+        {
+          fromPrincipal: drawContext.instanceId,
+        },
+      );
+    }
+  } catch (error) {
+    appendLog("screen", `auto-canvas draw failed: ${error.message}`, "warn");
+  } finally {
+    autoCanvas.flushing = false;
+  }
+}
+
+function queueTerminalAutoCanvasLine(line) {
+  const operation = parseAutoCanvasStdoutLine(line);
+  if (!operation) {
+    return;
+  }
+
+  const drawContext = getActiveScreenDrawContext();
+  if (!drawContext) {
+    if (!state.terminal.autoCanvas.warnedMissingScreen) {
+      state.terminal.autoCanvas.warnedMissingScreen = true;
+      appendTerminalOutput("# auto-canvas: no active screen; run `screen.start user` then `screen.open asm 320 240`");
+    }
+    return;
+  }
+
+  state.terminal.autoCanvas.warnedMissingScreen = false;
+  state.terminal.autoCanvas.queuedOperations.push(operation);
+  void flushTerminalAutoCanvasQueue();
 }
 
 function describeTerminalStdioSession(session) {
@@ -497,6 +763,9 @@ function appendTerminalStdioChunk(session, stream, chunkText) {
       continue;
     }
     appendTerminalOutput(`${prefix} | ${line}`);
+    if (stream === "stdout") {
+      queueTerminalAutoCanvasLine(line);
+    }
   }
 }
 
@@ -506,6 +775,9 @@ function flushTerminalStdioRemainder(session, stream) {
   const remainder = session[remainderKey];
   if (typeof remainder === "string" && remainder.length > 0) {
     appendTerminalOutput(`${prefix} | ${remainder}`);
+    if (stream === "stdout") {
+      queueTerminalAutoCanvasLine(remainder);
+    }
     session[remainderKey] = "";
   }
 }
@@ -1250,6 +1522,8 @@ function resetTerminalGuardrails() {
   state.terminal.cwd = TERMINAL_INITIAL_CWD;
   state.terminal.permissions = createInitialTerminalPermissions();
   state.terminal.ownedInstances = new Set();
+  state.terminal.autoCanvas = createInitialTerminalAutoCanvasState();
+  state.terminal.exampleWorkspaceSeededFor = null;
   if (typeof state.screen.instanceId === "string" && state.screen.instanceId.length > 0) {
     state.terminal.ownedInstances.add(state.screen.instanceId);
   }
@@ -2208,6 +2482,189 @@ function describeTerminalState() {
   };
 }
 
+function createTerminalExampleWorkspaceReadme() {
+  const lines = [
+    "# Web Kernel AssemblyScript Examples",
+    "",
+    `Seeded workspace: ${TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR}`,
+    "",
+    "Compile + run flow:",
+    "1. Pick an example file below.",
+    "2. Compile to a new app id in the user channel.",
+    "3. Run the compiled app.",
+    "4. Edit the source with nano and compile again.",
+    "",
+    "Examples:",
+  ];
+
+  for (const program of TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_PROGRAMS) {
+    const sourcePath = `${TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR}/${program.fileName}`;
+    lines.push(`- ${program.fileName}: ${program.summary}`);
+    lines.push(`  app.compile --lang assemblyscript ${sourcePath} ${program.appId} user`);
+    lines.push(`  run ${program.appId} user`);
+    lines.push(`  nano ${sourcePath}`);
+  }
+
+  lines.push("");
+  lines.push("Circle plotting tip:");
+  lines.push("- Start a canvas surface with `screen.start user` and `screen.open asm-circle 320 240`.");
+  lines.push("- Compile/run `circle_plotter.ts`; terminal auto-canvas will render `circle.pixel X Y` to the active screen.");
+  lines.push("- You can also emit `screen.pixel X Y [color]` from your app trace output for direct plotting.");
+  lines.push("");
+  lines.push("Create your own app:");
+  lines.push("- Copy an example into `/home/user_id/apps/<appId>/main.ts` using `nano`.");
+  lines.push("- Compile with `app.compile --lang assemblyscript <path> <appId> user`.");
+  lines.push("- Publish reruns automatically through the compile flow.");
+  return `${lines.join("\n")}\n`;
+}
+
+async function ensureTerminalExampleWorkspace(terminalInstanceId) {
+  const sendAsTerminal = (method, payload = {}, timeoutMs = 8000) =>
+    sendRequest(method, payload, [], timeoutMs, {
+      fromPrincipal: terminalInstanceId,
+    });
+
+  const ensureDirectory = async (terminalPath, kernelPath) => {
+    assertTerminalParentWritePermission(terminalPath, "examples.bootstrap");
+    const opened = await sendAsTerminal("kernel.fs.open", {
+      path: kernelPath,
+      type: "dir",
+      create: true,
+    });
+    if (opened.type !== "dir") {
+      throw new Error(`examples.bootstrap: expected directory at ${terminalPath}`);
+    }
+    registerTerminalPath(terminalPath, "dir");
+  };
+
+  const writeUtf8FileIfMissing = async (terminalPath, kernelPath, data) => {
+    try {
+      const stat = await sendAsTerminal("kernel.fs.stat", {
+        path: kernelPath,
+      });
+      if (stat.type !== "file") {
+        throw new Error(`examples.bootstrap: expected file at ${terminalPath}`);
+      }
+      registerTerminalPath(terminalPath, "file");
+      return false;
+    } catch (error) {
+      const code = getKernelErrorCode(error);
+      if (code !== "E_FS_NOT_FOUND") {
+        throw error;
+      }
+    }
+
+    assertTerminalParentWritePermission(terminalPath, "examples.bootstrap");
+    await sendAsTerminal("kernel.fs.write", {
+      path: kernelPath,
+      encoding: "utf8",
+      data,
+    });
+    registerTerminalPath(terminalPath, "file");
+    return true;
+  };
+
+  const patchUtf8FileIfContains = async (terminalPath, kernelPath, staleText, canonicalText) => {
+    let readResult;
+    try {
+      readResult = await sendAsTerminal("kernel.fs.read", {
+        path: kernelPath,
+        encoding: "utf8",
+      });
+    } catch (error) {
+      const code = getKernelErrorCode(error);
+      if (code === "E_FS_NOT_FOUND") {
+        return false;
+      }
+      throw error;
+    }
+    const currentData = typeof readResult?.data === "string" ? readResult.data : "";
+    if (!currentData.includes(staleText)) {
+      return false;
+    }
+    const nextData = currentData.replace(staleText, canonicalText);
+    if (nextData === currentData) {
+      return false;
+    }
+    assertTerminalParentWritePermission(terminalPath, "examples.bootstrap");
+    await sendAsTerminal("kernel.fs.write", {
+      path: kernelPath,
+      encoding: "utf8",
+      data: nextData,
+    });
+    registerTerminalPath(terminalPath, "file");
+    return true;
+  };
+
+  await ensureDirectory(TERMINAL_EXAMPLE_WORKSPACE_DIR, TERMINAL_EXAMPLE_WORKSPACE_KERNEL_DIR);
+  await ensureDirectory(TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR, TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_KERNEL_DIR);
+
+  let createdCount = 0;
+  let updatedCount = 0;
+  const readmeCreated = await writeUtf8FileIfMissing(
+    TERMINAL_EXAMPLE_README_PATH,
+    TERMINAL_EXAMPLE_README_KERNEL_PATH,
+    createTerminalExampleWorkspaceReadme(),
+  );
+  if (readmeCreated) {
+    createdCount += 1;
+  }
+
+  for (const program of TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_PROGRAMS) {
+    const terminalPath = `${TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR}/${program.fileName}`;
+    const kernelPath = `${TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_KERNEL_DIR}/${program.fileName}`;
+    const created = await writeUtf8FileIfMissing(terminalPath, kernelPath, `${program.source}\n`);
+    if (created) {
+      createdCount += 1;
+      continue;
+    }
+
+    if (program.fileName === "circle_plotter.ts") {
+      const updated = await patchUtf8FileIfContains(
+        terminalPath,
+        kernelPath,
+        CIRCLE_PLOTTER_STALE_DECISION_LINE,
+        CIRCLE_PLOTTER_CANONICAL_DECISION_LINE,
+      );
+      if (updated) {
+        updatedCount += 1;
+      }
+    }
+  }
+
+  return {
+    workspacePath: TERMINAL_EXAMPLE_WORKSPACE_DIR,
+    assemblyScriptPath: TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_DIR,
+    createdCount,
+    updatedCount,
+    totalFiles: TERMINAL_EXAMPLE_ASSEMBLYSCRIPT_PROGRAMS.length + 1,
+  };
+}
+
+async function ensureTerminalExampleWorkspaceBootstrapped() {
+  const terminalInstanceId = state.terminal.instanceId;
+  if (typeof terminalInstanceId !== "string" || terminalInstanceId.length === 0) {
+    return;
+  }
+  if (state.terminal.exampleWorkspaceSeededFor === terminalInstanceId) {
+    return;
+  }
+
+  const seeded = await ensureTerminalExampleWorkspace(terminalInstanceId);
+  state.terminal.exampleWorkspaceSeededFor = terminalInstanceId;
+  if (seeded.createdCount > 0 || seeded.updatedCount > 0) {
+    appendTerminalOutput(
+      `# example workspace ready: ${seeded.workspacePath} (${seeded.createdCount} created, ${seeded.updatedCount} updated)`,
+    );
+  } else {
+    appendTerminalOutput(`# example workspace available: ${seeded.workspacePath}`);
+  }
+  appendLog(
+    "terminal",
+    `example workspace ready at ${seeded.assemblyScriptPath} (${seeded.createdCount} created, ${seeded.updatedCount} updated, ${seeded.totalFiles} tracked)`,
+  );
+}
+
 async function ensureTerminalReady({ restart = false } = {}) {
   if (!state.kernelReady) {
     throw new Error("Kernel is not ready");
@@ -2242,6 +2699,11 @@ async function ensureTerminalReady({ restart = false } = {}) {
         : null;
       if (matching?.status === "running") {
         state.terminal.status = "ready";
+        try {
+          await ensureTerminalExampleWorkspaceBootstrapped();
+        } catch (error) {
+          appendLog("terminal", `example workspace bootstrap failed: ${error.message}`, "warn");
+        }
         renderWindowState();
         return state.terminal.instanceId;
       }
@@ -2276,6 +2738,11 @@ async function ensureTerminalReady({ restart = false } = {}) {
     );
   } catch (error) {
     appendLog("terminal", `home bootstrap failed: ${error.message}`, "warn");
+  }
+  try {
+    await ensureTerminalExampleWorkspaceBootstrapped();
+  } catch (error) {
+    appendLog("terminal", `example workspace bootstrap failed: ${error.message}`, "warn");
   }
   state.terminal.status = "ready";
   appendTerminalOutput(`# terminal ready: ${state.terminal.instanceId} (${state.terminal.cwd})`);
@@ -3386,7 +3853,12 @@ async function executeTerminalCommand(commandLine) {
         throw new Error("screen.clear usage: screen.clear <screenId> [color]");
       }
       const screenId = requireScreenId(tokens[1], "screen.clear screenId");
-      const color = tokens[2];
+      const screenRecord = state.screen.screens.get(screenId);
+      const color =
+        tokens[2] ??
+        (typeof screenRecord?.backgroundColor === "string"
+          ? screenRecord.backgroundColor
+          : SCREEN_DEFAULT_BACKGROUND_COLOR);
       const result = await sendScreenRequest("kernel.screen.draw", {
         screenId,
         operations: [

@@ -1,6 +1,22 @@
 {
   "schema": "web-kernel.budgets.v1",
   "version": "2026-02-08-p5.7-screen-utilities-canvas",
+  "policy": {
+    "allowedReasonCodes": [
+      "feature-growth",
+      "security-hardening",
+      "bugfix-overhead",
+      "tooling-overhead",
+      "debt-paydown"
+    ]
+  },
+  "changes": [
+    {
+      "version": "2026-02-08-p5.7-screen-utilities-canvas",
+      "reasonCode": "feature-growth",
+      "summary": "Added userland screen utilities and shell canvas rendering support."
+    }
+  ],
   "limits": {
     "dist/index.html": 24576,
     "dist/service-worker.js": 8192,

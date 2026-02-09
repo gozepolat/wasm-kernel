@@ -1213,6 +1213,22 @@ test("phase1: stdio pipe open/close and queue backpressure are deterministic", a
   assert.equal(reopened.ok, true);
 });
 
+test("phase1: default stdout queue preserves burst trace output before pipes are attached", async () => {
+  const { runtime } = createRuntime();
+  const instance = {
+    stdio: runtime.createInstanceStdioState("app-burst"),
+  };
+  const stdoutStream = instance.stdio.streams.stdout;
+  const burstLineCount = 420;
+
+  for (let index = 0; index < burstLineCount; index += 1) {
+    runtime.appendInstanceStdioOutput(instance, "stdout", `circle.pixel ${index} ${index}\n`, "env.trace");
+  }
+
+  assert.equal(stdoutStream.droppedChunks, 0);
+  assert.equal(stdoutStream.queue.length, burstLineCount);
+});
+
 test("phase1: quotas for memory pages, ipc queue depth, and message size", async () => {
   const { runtime, outbound } = createRuntime({
     maxMemoryPages: 1,

@@ -24,7 +24,7 @@
       "id": "signature.trust-store-validation",
       "required": true,
       "description": "Signature policy and trust-store validate before release.",
-      "command": "./scripts/validate_signature_policy.sh config/signature-policy.release.json"
+      "command": "./scripts/validate_signature_policy.sh config/signature-policy.release.json release"
     }
   ],
   "rollback": {

@@ -145,6 +145,11 @@ test("phase6: versioned bundle budgets cover critical loader and worker artifact
   assert.equal(config.schema, "web-kernel.budgets.v1");
   assert.equal(typeof config.version, "string");
   assert.ok(config.version.length > 0);
+  assert.ok(config.policy && typeof config.policy === "object");
+  assert.ok(Array.isArray(config.policy.allowedReasonCodes));
+  assert.ok(config.policy.allowedReasonCodes.length > 0);
+  assert.ok(Array.isArray(config.changes));
+  assert.ok(config.changes.length > 0);
   assert.ok(config.limits && typeof config.limits === "object");
   assert.ok(config.groups && typeof config.groups === "object");
 
@@ -160,4 +165,11 @@ test("phase6: versioned bundle budgets cover critical loader and worker artifact
 
   assert.ok(config.groups["worker-critical-path"], "missing worker-critical-path group budget");
   assert.ok(config.groups["shell-critical-path"], "missing shell-critical-path group budget");
+
+  const currentChange = config.changes.find((entry) => entry?.version === config.version);
+  assert.ok(currentChange, "missing budget change entry for current version");
+  assert.equal(typeof currentChange.reasonCode, "string");
+  assert.ok(config.policy.allowedReasonCodes.includes(currentChange.reasonCode));
+  assert.equal(typeof currentChange.summary, "string");
+  assert.ok(currentChange.summary.length > 0);
 });
