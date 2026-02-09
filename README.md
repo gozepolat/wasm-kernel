@@ -1,4 +1,4 @@
-# Web Kernel
+# Wasm Kernel
 
 Static-first, offline-first browser runtime for loading and running capability-gated Wasm apps.
 
