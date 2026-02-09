@@ -895,6 +895,59 @@ test("phase1: userland screen package can open, draw, inspect, and close canvas 
   assert.equal(deniedOpen.error.code, "E_CAPABILITY");
 });
 
+test("phase1: screen draw batches accept 256 operations and reject 257", async () => {
+  const { runtime, outbound } = createRuntime();
+
+  await boot(runtime, outbound);
+  const screenApp = await spawn(runtime, outbound, "user.screen");
+
+  const opened = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.open",
+    payload: {
+      name: "phase1-screen-batch",
+      width: 96,
+      height: 64,
+    },
+  });
+  assert.equal(opened.ok, true);
+  const screenId = opened.result.screen.screenId;
+
+  const allowedOperations = Array.from({ length: 256 }, (_value, index) => ({
+    kind: "pixel",
+    x: index % 32,
+    y: Math.floor(index / 32),
+    color: "#38bdf8",
+  }));
+  const allowed = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.draw",
+    payload: {
+      screenId,
+      operations: allowedOperations,
+    },
+  });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.result.appliedOperationCount, 256);
+
+  const rejectedOperations = Array.from({ length: 257 }, (_value, index) => ({
+    kind: "pixel",
+    x: index % 32,
+    y: Math.floor(index / 32),
+    color: "#38bdf8",
+  }));
+  const rejected = await invoke(runtime, outbound, {
+    from: screenApp.instanceId,
+    method: "kernel.screen.draw",
+    payload: {
+      screenId,
+      operations: rejectedOperations,
+    },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, "E_SCREEN_REQUEST");
+});
+
 test("phase1: spawn executes wasm entrypoint and captures stdout/stderr", async () => {
   const { runtime, outbound } = createRuntime();
 

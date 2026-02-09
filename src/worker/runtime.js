@@ -38,6 +38,7 @@ const DEFAULT_SCREEN_WIDTH = 640;
 const DEFAULT_SCREEN_HEIGHT = 360;
 const MAX_SCREEN_DIMENSION = 4096;
 const DEFAULT_SCREEN_MAX_OPERATIONS = 1024;
+const MAX_SCREEN_DRAW_OPERATIONS_PER_REQUEST = 256;
 const DEFAULT_SCREEN_BACKGROUND = "#030712";
 const DEFAULT_SCREEN_DRAW_COLOR = "#dbeafe";
 const DEFAULT_SCREEN_LINE_WIDTH = 1;
@@ -4402,8 +4403,11 @@ export class KernelRuntime {
     if (!Array.isArray(request.operations) || request.operations.length === 0) {
       throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations must be a non-empty array`);
     }
-    if (request.operations.length > 64) {
-      throw new KernelError("E_SCREEN_REQUEST", `${methodName} operations cannot exceed 64 entries`);
+    if (request.operations.length > MAX_SCREEN_DRAW_OPERATIONS_PER_REQUEST) {
+      throw new KernelError(
+        "E_SCREEN_REQUEST",
+        `${methodName} operations cannot exceed ${MAX_SCREEN_DRAW_OPERATIONS_PER_REQUEST} entries`,
+      );
     }
     return {
       screenId,

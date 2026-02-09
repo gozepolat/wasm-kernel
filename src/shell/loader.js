@@ -350,7 +350,7 @@ const SCREEN_DEFAULT_WIDTH = 640;
 const SCREEN_DEFAULT_HEIGHT = 360;
 const SCREEN_DEFAULT_BACKGROUND_COLOR = "#030712";
 const SCREEN_LOG_LIMIT = 24;
-const TERMINAL_AUTO_CANVAS_BATCH_SIZE = 64;
+const TERMINAL_AUTO_CANVAS_BATCH_SIZE = 256;
 const TERMINAL_AUTO_CANVAS_DEFAULT_COLOR = "#38bdf8";
 const TERMINAL_EDITOR_JS_KEYWORD_PATTERN =
   /\b(?:async|await|break|case|catch|class|const|continue|default|else|export|extends|false|finally|for|function|if|import|let|new|null|return|static|super|switch|this|throw|true|try|typeof|var|while)\b/g;
@@ -1068,6 +1068,10 @@ function createInitialScreenState() {
     screens: new Map(),
     events: [],
     busy: false,
+    canvasContext: null,
+    renderedScreenId: null,
+    renderedOperationCount: 0,
+    renderedDroppedOperations: 0,
   };
 }
 
@@ -1648,11 +1652,32 @@ function drawScreenOperation(context, operation) {
   }
 }
 
+function resetScreenRenderCache() {
+  state.screen.renderedScreenId = null;
+  state.screen.renderedOperationCount = 0;
+  state.screen.renderedDroppedOperations = 0;
+}
+
+function getScreenCanvasContext() {
+  if (!screenCanvasNode) {
+    return null;
+  }
+  if (state.screen.canvasContext) {
+    return state.screen.canvasContext;
+  }
+  const context = screenCanvasNode.getContext("2d");
+  if (!context) {
+    return null;
+  }
+  state.screen.canvasContext = context;
+  return context;
+}
+
 function renderScreenCanvas() {
   if (!screenCanvasNode) {
     return;
   }
-  const context = screenCanvasNode.getContext("2d");
+  const context = getScreenCanvasContext();
   if (!context) {
     return;
   }
@@ -1660,6 +1685,7 @@ function renderScreenCanvas() {
     typeof state.screen.activeScreenId === "string" ? state.screen.screens.get(state.screen.activeScreenId) : null;
   const width = activeScreen?.width ?? SCREEN_DEFAULT_WIDTH;
   const height = activeScreen?.height ?? SCREEN_DEFAULT_HEIGHT;
+  const resized = screenCanvasNode.width !== width || screenCanvasNode.height !== height;
   if (screenCanvasNode.width !== width) {
     screenCanvasNode.width = width;
   }
@@ -1667,17 +1693,45 @@ function renderScreenCanvas() {
     screenCanvasNode.height = height;
   }
 
-  context.fillStyle = activeScreen?.backgroundColor ?? "#030712";
-  context.fillRect(0, 0, screenCanvasNode.width, screenCanvasNode.height);
   if (!activeScreen) {
+    resetScreenRenderCache();
+    context.fillStyle = "#030712";
+    context.fillRect(0, 0, screenCanvasNode.width, screenCanvasNode.height);
     context.fillStyle = "#9ca3af";
     context.font = "14px 'IBM Plex Mono', monospace";
     context.fillText("no active screen", 12, 12);
     return;
   }
-  for (const operation of activeScreen.operations) {
-    drawScreenOperation(context, operation);
+
+  const droppedOperations =
+    Number.isInteger(activeScreen.droppedOperations) && activeScreen.droppedOperations >= 0
+      ? activeScreen.droppedOperations
+      : 0;
+  const canIncrementallyRender =
+    !resized &&
+    state.screen.renderedScreenId === activeScreen.screenId &&
+    state.screen.renderedDroppedOperations === droppedOperations &&
+    state.screen.renderedOperationCount >= 0 &&
+    state.screen.renderedOperationCount <= activeScreen.operations.length;
+
+  if (!canIncrementallyRender) {
+    context.fillStyle = activeScreen.backgroundColor ?? "#030712";
+    context.fillRect(0, 0, screenCanvasNode.width, screenCanvasNode.height);
+    for (const operation of activeScreen.operations) {
+      drawScreenOperation(context, operation);
+    }
+    state.screen.renderedScreenId = activeScreen.screenId;
+    state.screen.renderedOperationCount = activeScreen.operations.length;
+    state.screen.renderedDroppedOperations = droppedOperations;
+    return;
   }
+
+  for (let index = state.screen.renderedOperationCount; index < activeScreen.operations.length; index += 1) {
+    drawScreenOperation(context, activeScreen.operations[index]);
+  }
+  state.screen.renderedScreenId = activeScreen.screenId;
+  state.screen.renderedOperationCount = activeScreen.operations.length;
+  state.screen.renderedDroppedOperations = droppedOperations;
 }
 
 function renderScreenState() {
@@ -1721,7 +1775,54 @@ function applyScreenListSnapshot(snapshot, { replace = true } = {}) {
   } else if (!state.screen.screens.has(state.screen.activeScreenId)) {
     state.screen.activeScreenId = state.screen.screens.keys().next().value ?? null;
   }
+  resetScreenRenderCache();
   renderScreenState();
+}
+
+function applyRuntimeScreenEvent(payload) {
+  if (!payload || typeof payload !== "object" || payload.event !== "screen.draw") {
+    return false;
+  }
+  const screenId = typeof payload.screenId === "string" ? payload.screenId : null;
+  if (!screenId) {
+    return false;
+  }
+  const screen = state.screen.screens.get(screenId);
+  if (!screen) {
+    return false;
+  }
+
+  const operations = (Array.isArray(payload.operations) ? payload.operations : [])
+    .map((operation) => normalizeScreenOperationRecord(operation))
+    .filter((operation) => operation !== null);
+  if (operations.length === 0) {
+    return false;
+  }
+  for (const operation of operations) {
+    screen.operations.push(operation);
+  }
+
+  const operationCount =
+    Number.isInteger(payload.operationCount) && payload.operationCount >= 0
+      ? payload.operationCount
+      : screen.operations.length;
+  if (screen.operations.length > operationCount) {
+    screen.operations.splice(0, screen.operations.length - operationCount);
+  }
+  screen.operationCount = operationCount;
+
+  if (Number.isInteger(payload.droppedOperations) && payload.droppedOperations >= 0) {
+    screen.droppedOperations = payload.droppedOperations;
+  }
+  if (typeof payload.timestamp === "string" && payload.timestamp.length > 0) {
+    screen.updatedAt = payload.timestamp;
+  }
+  if (typeof payload.activeScreenId === "string" && state.screen.screens.has(payload.activeScreenId)) {
+    state.screen.activeScreenId = payload.activeScreenId;
+  }
+
+  renderScreenState();
+  return true;
 }
 
 async function refreshScreenStateFromKernel({ quiet = false } = {}) {
@@ -6372,11 +6473,14 @@ function handleKernelEvent(envelope) {
           payload.reason ? ` (${payload.reason})` : ""
         }`,
       );
-      void refreshScreenStateFromKernel({
-        quiet: true,
-      }).catch((error) => {
-        appendLog("screen", `event sync failed: ${error.message}`, "warn");
-      });
+      const handled = applyRuntimeScreenEvent(payload);
+      if (!handled) {
+        void refreshScreenStateFromKernel({
+          quiet: true,
+        }).catch((error) => {
+          appendLog("screen", `event sync failed: ${error.message}`, "warn");
+        });
+      }
       break;
     }
     default:
@@ -6386,17 +6490,17 @@ function handleKernelEvent(envelope) {
 }
 
 function initializeWorker() {
+  const previousScreenAppId = state.screen.appId;
+  const previousScreenChannel = state.screen.channel;
   state.sharedIpc.enabled = false;
   state.sharedIpc.endpoint = null;
   state.runtimeMode.transport = "postMessage";
   state.terminal.instanceId = null;
   state.terminal.status = "booting";
   state.terminal.busy = false;
-  state.screen.instanceId = null;
-  state.screen.status = "idle";
-  state.screen.activeScreenId = null;
-  state.screen.screens = new Map();
-  state.screen.events = [];
+  state.screen = createInitialScreenState();
+  state.screen.appId = previousScreenAppId;
+  state.screen.channel = previousScreenChannel;
   if (screenLogNode) {
     screenLogNode.textContent = "No screen events yet. Use `screen.start` and `screen.open` in terminal.";
   }
